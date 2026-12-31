@@ -1142,10 +1142,12 @@ class App:
                     results.put((None, str(exc)))
 
             def poll():
+                if not d.winfo_exists():
+                    return
                 try:
                     result, error = results.get_nowait()
                 except queue.Empty:
-                    d.after(60, poll)
+                    self.root.after(60, poll)
                     return
                 refresh.enabled = True
                 refresh.redraw()
@@ -1165,7 +1167,7 @@ class App:
                 populate()
 
             threading.Thread(target=work, daemon=True).start()
-            d.after(60, poll)
+            self.root.after(60, poll)
 
         def connect_selected(_=None):
             if connect.enabled and devices.curselection():

@@ -956,10 +956,17 @@ def bt_controllers():
     """Paired Bluetooth gamepads as [(mac, name, connected)]."""
     devices = bluetoothctl('devices', 'Paired')
     pads = []
+    last_error = None
     for mac, name in re.findall(r'^Device (' + BT_ADDRESS + r') (.+)$', devices, re.M):
-        connected = bt_pad_state(mac)
+        try:
+            connected = bt_pad_state(mac)
+        except RuntimeError as exc:
+            last_error = exc
+            continue
         if connected is not None:
             pads.append((mac, name.strip(), connected))
+    if not pads and last_error is not None:
+        raise last_error
     return pads
 
 
