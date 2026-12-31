@@ -18,7 +18,7 @@ Linux-пакет содержит эмулятор, Tk-лаунчер, конс�
 - около 40 ГБ свободного места;
 - Python 3.8 или новее;
 - Tk 8.6 для графического лаунчера (`python3-tk` в Debian/Ubuntu, `tk` в Arch);
-- CMake 3.24 или новее для сборки из исходников.
+- CMake 3.26 или новее для сборки с версией OpenAL Soft из репозитория.
 
 Зависимости сборки такие же, как у shadPS4. Примеры для популярных дистрибутивов:
 
@@ -26,26 +26,26 @@ Debian/Ubuntu:
 
 ```bash
 sudo apt install build-essential clang clang-tools git cmake ninja-build libasound2-dev libpulse-dev \
-  libopenal-dev libssl-dev zlib1g-dev libedit-dev libudev-dev libevdev-dev libsdl2-dev \
+  libopenal-dev libssl-dev zlib1g-dev libedit-dev libudev-dev libevdev-dev libsdl2-dev libxtst-dev \
   libjack-dev libsndio-dev libvulkan-dev vulkan-validationlayers libpng-dev uuid-dev python3-tk
 ```
 
-В Ubuntu 22.04 штатный CMake 3.22 слишком старый. Установите актуальную версию CMake или собирайте в
-контейнере/дистрибутиве поновее.
+Перед сборкой проверьте версию командой `cmake --version`. В Debian 12 штатная версия CMake — 3.25,
+в Ubuntu 22.04 — 3.22. Установите более новую версию CMake или собирайте в контейнере поновее.
 
 Fedora:
 
 ```bash
 sudo dnf install clang git cmake ninja-build alsa-lib-devel pipewire-jack-audio-connection-kit-devel \
   openal-soft-devel openssl-devel libevdev-devel systemd-devel libXext-devel libXcursor-devel \
-  libXi-devel libXrandr-devel vulkan-devel vulkan-validation-layers libpng-devel libuuid-devel \
+  libXi-devel libXrandr-devel libXtst-devel vulkan-devel vulkan-validation-layers libpng-devel libuuid-devel \
   python3-tkinter
 ```
 
 Arch Linux:
 
 ```bash
-sudo pacman -S base-devel clang git cmake ninja sdl2 vulkan-validation-layers libpng util-linux python tk
+sudo pacman -S base-devel clang git cmake ninja sdl2 libxtst vulkan-validation-layers libpng util-linux python tk
 ```
 
 ## Сборка

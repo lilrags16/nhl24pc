@@ -251,7 +251,7 @@ Only needed to change the emulator or launcher; players use the release packages
 
 - Windows 10/11, [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
   (MSVC v143 + Windows SDK), [LLVM](https://github.com/llvm/llvm-project/releases) (clang-cl, lld),
-  [CMake](https://cmake.org/) 3.24+, [Ninja](https://ninja-build.org/), [Vulkan SDK](https://vulkan.lunarg.com/).
+  [CMake](https://cmake.org/) 3.26+, [Ninja](https://ninja-build.org/), [Vulkan SDK](https://vulkan.lunarg.com/).
 - `git clone --recursive https://github.com/HajDEO/nhl24pc.git`
 - `powershell -ExecutionPolicy Bypass -File tools\build_nhlport.ps1 -DebugInfo` → `build\nhl24.exe` (+ `.pdb`)
 - `powershell -ExecutionPolicy Bypass -File launcher\build_launcher.ps1` → `build\launcher.exe`
@@ -259,7 +259,7 @@ Only needed to change the emulator or launcher; players use the release packages
 
 ### Linux
 
-- Install CMake 3.24+ and the compiler/development packages listed in [the Linux build guide](documents/building-linux.md).
+- Install CMake 3.26+ and the compiler/development packages listed in [the Linux build guide](documents/building-linux.md).
 - `git clone --recursive https://github.com/HajDEO/nhl24pc.git`
 - `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++`
 - `cmake --build build --parallel` → `build/nhl24`

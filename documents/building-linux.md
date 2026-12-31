@@ -6,8 +6,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
 ## Build NHL24 PC for Linux
 
 NHL24 PC requires x86-64 Linux because the PS4 game's x86-64 code executes directly on the host CPU.
-The binary targets the x86-64-v3 baseline (Intel Haswell or AMD Excavator and newer). CMake 3.24 or
-newer is required. Clang 19 is the **recommended compiler** and is used by this fork's Linux CI build.
+The binary targets the x86-64-v3 baseline (Intel Haswell or AMD Excavator and newer). The bundled
+OpenAL Soft uses [a CMake 3.26 feature](https://cmake.org/cmake/help/v3.26/manual/cmake-generator-expressions.7.html#genex:BUILD_LOCAL_INTERFACE).
+Check `cmake --version` before building. Clang 19 is the **recommended compiler** and is used by this fork's Linux CI build.
 GCC is not currently tested by this fork's CI.
 
 ## Preparatory steps
@@ -31,7 +32,7 @@ Then install the build dependencies:
 ```bash
 sudo apt install build-essential clang-19 clang-tools-19 git cmake libasound2-dev \
     libpulse-dev libopenal-dev libssl-dev zlib1g-dev libedit-dev \
-    libudev-dev libevdev-dev libsdl2-dev libjack-dev libsndio-dev \
+    libudev-dev libevdev-dev libsdl2-dev libxtst-dev libjack-dev libsndio-dev \
     libvulkan-dev vulkan-validationlayers libpng-dev ninja-build uuid-dev
 ```
 
@@ -41,7 +42,7 @@ sudo apt install build-essential clang-19 clang-tools-19 git cmake libasound2-de
 sudo dnf install ninja-build clang git cmake libatomic alsa-lib-devel \
     pipewire-jack-audio-connection-kit-devel openal-soft-devel \
     openssl-devel libevdev-devel libudev-devel libXext-devel \
-    libXcursor-devel libXi-devel libXrandr-devel libXScrnSaver-devel \
+    libXcursor-devel libXi-devel libXrandr-devel libXScrnSaver-devel libXtst-devel \
     vulkan-devel vulkan-validation-layers libpng-devel libuuid-devel
 ```
 
@@ -49,7 +50,7 @@ sudo dnf install ninja-build clang git cmake libatomic alsa-lib-devel \
 
 ```bash
 sudo pacman -S base-devel clang git cmake sndio jack2 openal \
-    sdl2 vulkan-validation-layers libpng ninja util-linux
+    sdl2 libxtst vulkan-validation-layers libpng ninja util-linux
 ```
 
 **Note**: The upstream `shadps4-git` AUR package does not build this NHL24 PC fork. Build this repository directly.
@@ -59,7 +60,7 @@ sudo pacman -S base-devel clang git cmake sndio jack2 openal \
 ```bash
 sudo zypper install clang git cmake libasound2 libpulse-devel \
     libsndio7 libjack-devel openal-soft-devel libopenssl-devel \
-    zlib-devel libedit-devel systemd-devel libevdev-devel \
+    zlib-devel libedit-devel systemd-devel libevdev-devel libXtst-devel \
     vulkan-devel vulkan-validationlayers libpng-devel libuuid-devel ninja
 ```
 

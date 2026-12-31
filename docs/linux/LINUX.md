@@ -19,7 +19,7 @@ Supported game packages:
 - about 40 GB free for the extracted game
 - Python 3.8 or newer
 - Tk 8.6 for the graphical launcher (`python3-tk` on Debian/Ubuntu, `tk` on Arch)
-- CMake 3.24 or newer when building from source
+- CMake 3.26 or newer for source builds with the bundled OpenAL Soft
 
 The emulator build dependencies are the same as upstream shadPS4. Common packages are shown below.
 
@@ -27,26 +27,26 @@ Debian/Ubuntu:
 
 ```bash
 sudo apt install build-essential clang clang-tools git cmake ninja-build libasound2-dev libpulse-dev \
-  libopenal-dev libssl-dev zlib1g-dev libedit-dev libudev-dev libevdev-dev libsdl2-dev \
+  libopenal-dev libssl-dev zlib1g-dev libedit-dev libudev-dev libevdev-dev libsdl2-dev libxtst-dev \
   libjack-dev libsndio-dev libvulkan-dev vulkan-validationlayers libpng-dev uuid-dev python3-tk
 ```
 
-Ubuntu 22.04's repository contains CMake 3.22, which is too old. Install a current CMake release or
-build in a newer distro/container.
+Check `cmake --version` before building. Debian 12 ships CMake 3.25 and Ubuntu 22.04 ships 3.22.
+On those systems, install a newer CMake release or build in a newer container.
 
 Fedora:
 
 ```bash
 sudo dnf install clang git cmake ninja-build alsa-lib-devel pipewire-jack-audio-connection-kit-devel \
   openal-soft-devel openssl-devel libevdev-devel systemd-devel libXext-devel libXcursor-devel \
-  libXi-devel libXrandr-devel vulkan-devel vulkan-validation-layers libpng-devel libuuid-devel \
+  libXi-devel libXrandr-devel libXtst-devel vulkan-devel vulkan-validation-layers libpng-devel libuuid-devel \
   python3-tkinter
 ```
 
 Arch Linux:
 
 ```bash
-sudo pacman -S base-devel clang git cmake ninja sdl2 vulkan-validation-layers libpng util-linux python tk
+sudo pacman -S base-devel clang git cmake ninja sdl2 libxtst vulkan-validation-layers libpng util-linux python tk
 ```
 
 ## Build
