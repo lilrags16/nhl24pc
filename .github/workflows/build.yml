@@ -41,8 +41,10 @@ jobs:
     - name: Check Linux launcher syntax
       run: |
         python3 -m py_compile docs/linux/nhl24-linux.py docs/linux/nhl24-launcher.py
-        bash -n docs/linux/make-linux-repack.sh docs/linux/make-linux-appimage.sh \
-          docs/linux/nhl24.sh docs/linux/patch_launcher.sh docs/linux/appimage/AppRun
+        for script in docs/linux/*.sh; do
+          bash -n "$script"
+        done
+        sh -n docs/linux/appimage/AppRun
 
     - name: Add LLVM repository
       run: |
@@ -61,7 +63,7 @@ jobs:
           libxrandr-dev libxss-dev libxtst-dev python3-tk desktop-file-utils appstream curl xvfb
 
     - name: Cache CMake build
-      uses: hendrikmuhs/ccache-action@v1.2.21
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       env:
         cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
       with:
@@ -180,9 +182,9 @@ jobs:
         echo "shorthash=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
     - name: Cache CMake Build
-      uses: hendrikmuhs/ccache-action@v1.2.21
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       env:
-          cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
+        cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
       with:
         append-timestamp: false
         key: ${{ env.cache-name }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
