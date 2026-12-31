@@ -488,28 +488,20 @@ T Translator::GetSrc16(const InstOperand& operand) {
         }
     };
 
-    const auto number_format = []() -> AmdGpu::NumberFormat {
-        if constexpr (is_float) {
-            return AmdGpu::NumberFormat::Float;
-        } else {
-            return AmdGpu::NumberFormat::Uint;
-        }
-    }();
-
-    const bool is_sdwa_byte = operand.sdwa_sel <= SdwaSelector::Byte3;
     const bool hi_half = operand.sdwa_sel == SdwaSelector::Word1 ||
                          (operand.sdwa_sel == SdwaSelector::Invalid && operand.op_sel.op_sel);
 
-    const auto from_u32 = [&](const IR::U32& u) -> T {
-        if constexpr (is_float) {
-            return IR::F32{ir.CompositeExtract(ir.Unpack2x16(number_format, u), hi_half ? 1 : 0)};
-        } else if (is_sdwa_byte) {
+    const auto from_u32 = [&](IR::U32 bits) -> T {
+        if (operand.sdwa_sel <= SdwaSelector::Byte3) {
             const u32 offset = static_cast<u32>(operand.sdwa_sel) * 8u;
-            return ir.BitFieldExtract(u, ir.Imm32(offset), ir.Imm32(8u),
-                                      is_signed || operand.input_modifier.sext);
+            bits = ir.BitFieldExtract(bits, ir.Imm32(offset), ir.Imm32(8u),
+                                      !is_float && operand.input_modifier.sext);
+        }
+        if constexpr (is_float) {
+            const auto halves = ir.Unpack2x16(AmdGpu::NumberFormat::Float, bits);
+            return IR::F32{ir.CompositeExtract(halves, hi_half ? 1 : 0)};
         } else {
-            return ir.BitFieldExtract(u, ir.Imm32(hi_half ? 16u : 0u), ir.Imm32(16u),
-                                      is_signed || operand.input_modifier.sext);
+            return ir.BitFieldExtract(bits, ir.Imm32(hi_half ? 16u : 0u), ir.Imm32(16u), is_signed);
         }
     };
 
