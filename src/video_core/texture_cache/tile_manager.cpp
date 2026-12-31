@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+#include "common/div_ceil.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -34,6 +36,17 @@ struct TilingInfo {
     u32 num_mips;
     std::array<MipInfo, MAX_MIPS> mips;
 };
+
+static void DispatchTiling(vk::CommandBuffer cmdbuf, const ImageInfo& info, u32 max_groups_x) {
+    const u32 texels = info.guest_size / (info.num_bits / 8);
+    const u32 groups = Common::DivCeil(texels, 64ULL);
+    if (groups == 0) {
+        return;
+    }
+    // Power-of-two rows keep even the padded 2D grid within the shader's 32-bit texel index.
+    const u32 rows = std::bit_ceil(Common::DivCeil(groups, u64{max_groups_x}));
+    cmdbuf.dispatch(Common::DivCeil(groups, rows), rows, 1);
+}
 
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          Vulkan::Runtime& runtime_, StreamBuffer& stream_buffer_)
@@ -92,7 +105,7 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
         .num_bits = info.num_bits,
         .num_samples = info.num_samples,
         .is_tiler = is_tiler,
-        .alt_tile = info.alt_tile,
+        .alt_tile = info.UsesAltTiling(),
     };
     if (const auto it = tiling_pipelines.find(key); it != tiling_pipelines.end()) {
         return *it->second;
@@ -273,8 +286,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     }};
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
-    const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
-    cmdbuf.dispatch(dim_x, 1, 1);
+    DispatchTiling(cmdbuf, info, instance.MaxComputeWorkGroupCountX());
 
     runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
@@ -365,8 +377,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     }};
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
-    const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
-    cmdbuf.dispatch(dim_x, 1, 1);
+    DispatchTiling(cmdbuf, info, instance.MaxComputeWorkGroupCountX());
 
     runtime.AccessBuffer(out_buffer, out_offset, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
