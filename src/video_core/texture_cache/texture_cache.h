@@ -461,17 +461,19 @@ private:
 
     /// nhlport: NHL 24 builds its mip chains level by level (each downsample pass binds the
     /// texture with one more mip), which upstream handles by re-creating the image for every
-    /// level. Remember the deepest chain seen per (address, mip-0 size, format) and create the
+    /// level. Remember the deepest chain seen per (address, mip-0 size, format, layout) and create the
     /// image with that depth straight away.
     struct MipMemoKey {
         VAddr address;
         u32 width;
         u32 height;
         vk::Format format;
+        bool alt_tile;
         bool operator==(const MipMemoKey&) const = default;
         template <typename H>
         friend H AbslHashValue(H h, const MipMemoKey& k) {
-            return H::combine(std::move(h), k.address, k.width, k.height, static_cast<u32>(k.format));
+            return H::combine(std::move(h), k.address, k.width, k.height, static_cast<u32>(k.format),
+                              k.alt_tile);
         }
     };
     absl::flat_hash_map<MipMemoKey, u32> mip_memo;

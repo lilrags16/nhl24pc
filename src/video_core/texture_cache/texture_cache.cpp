@@ -393,13 +393,15 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
+        const bool different_layout = image_info.UsesAltTiling() != cache_image.info.UsesAltTiling();
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
         const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
-        if (image_info.BlockDim() != cache_image.info.BlockDim() ||
+        if (different_layout || image_info.BlockDim() != cache_image.info.BlockDim() ||
             lhs_block_size != rhs_block_size) {
             // Very likely this kind of overlap is caused by allocation from a pool.
             if (safe_to_delete) {
-                VideoCore::Perf::NoteFree(VideoCore::Perf::FreePoolAlias);
+                VideoCore::Perf::NoteFree(different_layout ? VideoCore::Perf::FreeTileMode
+                                                           : VideoCore::Perf::FreePoolAlias);
                 FreeImage(cache_image_id);
             } else {
                 NoteStaleAlias(cache_image_id);
@@ -481,8 +483,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size is greater but resources are not, because the tiling mode is different.
         // Likely the address is reused for a image with a different tiling mode.
-        if (image_info.tile_mode != cache_image.info.tile_mode ||
-            image_info.alt_tile != cache_image.info.alt_tile) {
+        if (image_info.tile_mode != cache_image.info.tile_mode) {
             if (safe_to_delete) {
                 VideoCore::Perf::NoteFree(VideoCore::Perf::FreeTileMode);
                 FreeImage(cache_image_id);
@@ -717,7 +718,7 @@ void TextureCache::RememberMips(const ImageInfo& info) {
         return;
     }
     auto& levels = mip_memo[MipMemoKey{info.guest_address, info.size.width, info.size.height,
-                                       info.pixel_format}];
+                                       info.pixel_format, info.UsesAltTiling()}];
     levels = std::max(levels, static_cast<u32>(info.resources.levels));
 }
 
@@ -725,8 +726,8 @@ void TextureCache::ApplyRememberedMips(ImageInfo& info) const {
     if (!MipMemoEnabled() || info.resources.layers != 1 || info.type != AmdGpu::ImageType::Color2D) {
         return;
     }
-    const auto it = mip_memo.find(
-        MipMemoKey{info.guest_address, info.size.width, info.size.height, info.pixel_format});
+    const auto it = mip_memo.find(MipMemoKey{info.guest_address, info.size.width, info.size.height,
+                                             info.pixel_format, info.UsesAltTiling()});
     if (it == mip_memo.end() || it->second <= info.resources.levels) {
         return;
     }
@@ -791,7 +792,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (cache_image.info.guest_size != info.guest_size) {
             continue;
         }
-        if (cache_image.info.size != info.size) {
+        if (cache_image.info.size != info.size ||
+            cache_image.info.UsesAltTiling() != info.UsesAltTiling()) {
             continue;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
