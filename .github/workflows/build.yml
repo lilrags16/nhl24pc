@@ -102,6 +102,10 @@ jobs:
         test -f "$package/config_default.json"
         test -f "$package/user/config.json"
         test -f "$package/user/patches/nhl24.xml"
+        cmp "$package/input_config/default.ini" "$package/user/input_config/default.ini"
+        SDL_JOYSTICK_HIDAPI_PS4=1 "$package/nhl24-linux.py" gamepad --status > "$package_dir/pad.txt"
+        grep -qx 'pad_mode=auto' "$package_dir/pad.txt"
+        grep -qx 'SDL_JOYSTICK_HIDAPI_PS4=1' "$package_dir/pad.txt"
         "$package/nhl24" --help > /dev/null
         launcher_status=0
         mkdir -p "$package_dir/home"
@@ -135,6 +139,13 @@ jobs:
         test -f "$scratch/data/user/config.json"
         test -f "$scratch/data/user/input_config/default.ini"
         test -f "$scratch/data/user/patches/nhl24.xml"
+        printf '%s\n' '{"pad_mode":"compat"}' > "$scratch/data/user/launcher_settings.json"
+        printf '%s\n' 'cross = circle' > "$scratch/data/user/input_config/default.ini"
+        HOME="$scratch/home" NHL24_DATA_ROOT="$scratch/data" APPIMAGE_EXTRACT_AND_RUN=1 \
+          "$image" gamepad --status > "$scratch/pad.txt"
+        grep -qx 'pad_mode=compat' "$scratch/pad.txt"
+        grep -qx 'SDL_JOYSTICK_HIDAPI_PS4=0' "$scratch/pad.txt"
+        grep -qx 'cross = circle' "$scratch/data/user/input_config/default.ini"
         printf 'keep-me\n' > "$scratch/data/user/config.json"
         HOME="$scratch/home" NHL24_DATA_ROOT="$scratch/data" APPIMAGE_EXTRACT_AND_RUN=1 \
           "$image" --appimage-smoke-test
