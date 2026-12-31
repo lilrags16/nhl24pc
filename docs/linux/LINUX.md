@@ -156,11 +156,15 @@ Other commands:
 - `remove-update` returns to the base game.
 - `desktop` recreates application-menu and desktop shortcuts.
 - `desktop --remove-wine` also removes obsolete Wine shortcuts created by older packages.
-- `gamepad` connects paired Bluetooth gamepads (see below).
+- `gamepad` lists paired Bluetooth gamepads. Use `gamepad MAC` to connect one or `gamepad --status` to check driver settings without Bluetooth.
 
 The graphical launcher exposes settings implemented by the current source: render resolution,
-fullscreen/windowed mode, HDR, VSync, frame limit, PS4 Pro mode, FSR, safe readbacks, diagnostics,
-DualShock 4 compatible mode, Russian game text and keyboard bindings.
+fullscreen/windowed mode, HDR, VSync, frame limit, FSR, safe readbacks, diagnostics,
+controller driver, Russian game text and keyboard bindings.
+
+**PS4 Pro (experimental)** is off by default. It changes how the emulator handles graphics and
+memory. If you see rendering problems or crashes, turn it off in the launcher or in `settings`.
+The Weak PC preset also switches it off. The first launch after a shader cache change can take longer.
 
 The portable archive places the game under `game/`, the update under `game-UPDATE/`, and
 saves/configuration under `user/`. Those same folders live under the AppImage data directory described
@@ -172,34 +176,34 @@ Logs are stored in `user/log/`:
 - `linux_run.log` captures launcher output.
 - `extract.log` and `install-gui.log` cover package installation.
 
-## Gamepads (DualShock 4 over Bluetooth)
+## Gamepads
 
-1. Kernel: `CONFIG_UHID`, `CONFIG_BT_HIDP` and `CONFIG_HID_SONY` (or `CONFIG_HID_PLAYSTATION`).
-2. BlueZ: `sudo systemctl enable --now bluetooth`.
-3. Access for SDL (gyro, touchpad, light bar): Gentoo `games-util/game-device-udev-rules`,
-   other distros `steam-devices`.
-4. Pair once: hold **Share + PS** until the light bar double-flashes fast, then
+USB controllers work without Bluetooth tools. For Bluetooth, pair the pad once in your desktop's
+Bluetooth settings. On a DualShock 4, hold **Share + PS** until the light bar flashes rapidly.
+The optional **Gamepad** dialog uses the host's BlueZ `bluetoothctl`, including in the AppImage.
+Turn on your pad, choose **Refresh**, select it and press **Connect**. Repeat for another pad.
 
-   ```bash
-   bluetoothctl --timeout 40 scan bredr          # find "Wireless Controller"
-   bluetoothctl pair MAC && bluetoothctl trust MAC && bluetoothctl connect MAC
-   ```
+```bash
+./nhl24-linux.py gamepad --status          # show driver settings offline
+./nhl24-linux.py gamepad                   # list paired gamepads and addresses
+./nhl24-linux.py gamepad AA:BB:CC:DD:EE:FF # replace with one listed address
+```
 
-   For a second pad keep the scan running (`bluetoothctl scan bredr &`) while pairing it,
-   otherwise BlueZ reports it as "not available".
+For the AppImage, replace `./nhl24-linux.py` with the AppImage filename and path. The connection
+command exits with an error if the selected pad is unpaired, unavailable or fails to connect.
 
-After that, connect the pads with the launcher's **Gamepad** button or `./nhl24-linux.py gamepad`
-before pressing PLAY. Both connect every paired gamepad that is not connected yet.
+Choose **PlayStation controller driver** in the launcher or change it in `settings`:
 
-**Third-party DualShock 4 copies** often ignore feature-report requests (`HIDP GET_REPORT request
-timed out` in `journalctl -u bluetooth`), do not reconnect with the PS button and do not work
-with `hid-sony`. For them: do not load `hid-sony` (`hid-generic` takes the pad), turn it on with
-Share + PS and the Gamepad button each time. The scripts start the emulator with
-`SDL_JOYSTICK_HIDAPI_PS4=0` ("DualShock 4 compatible mode", on by default; also in `settings`),
-otherwise SDL cannot open such a pad, and after one run without it the pad goes silent until it is
-switched off. A Sony pad bound to `hid-generic` gets the same treatment automatically. With an
-original pad you can turn the mode off to keep gyro and light bar control. When starting the
-emulator by hand, set the variable yourself.
+- **Auto** (default) uses the system driver for a PS4 or PS5 controller family when a matching
+  Sony device is bound to `hid-generic`. Connect controllers before starting the game.
+- **Native (SDL)** leaves SDL's own driver selection alone.
+- **Compatibility (DS4)** uses the system driver for DualShock 4 controllers. Try this if a
+  third-party pad connects but ignores input. Motion sensors and light bar control may be unavailable.
+
+These settings affect all pads of the same family in the emulator process. Explicit
+`SDL_JOYSTICK_HIDAPI_PS4` and `SDL_JOYSTICK_HIDAPI_PS5` values take precedence.
+The launcher restores missing controller bindings in older keyboard-only files when starting a game
+or saving keyboard settings. Existing controller mappings are preserved.
 
 ## Running from a source checkout
 

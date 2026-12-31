@@ -29,7 +29,7 @@ done
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 D="$TMP/$NAME"
-mkdir -p "$D/user/input_config" "$D/user/patches" "$D/source"
+mkdir -p "$D/user/input_config" "$D/input_config" "$D/user/patches" "$D/source"
 
 # Native binary, launcher and installer.
 install -m755 "$BIN" "$D/nhl24"
@@ -39,6 +39,7 @@ printf '%s\n' "$VERSION" > "$D/VERSION"
 # Portable user directory and the current 1.00/1.60 game patch.
 install -m644 "$REPO/release/user/config.json" "$D/config_default.json"
 install -m644 "$REPO/release/user/config.json" "$D/user/config.json"
+install -m644 "$REPO/release/user/input_config/default.ini" "$D/input_config/"
 install -m644 "$REPO/release/user/input_config/default.ini" \
     "$REPO/release/user/input_config/global.ini" "$D/user/input_config/"
 install -m644 "$REPO/game_patches/nhl24.xml" "$D/user/patches/"
