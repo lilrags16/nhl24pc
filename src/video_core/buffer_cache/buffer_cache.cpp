@@ -6,17 +6,18 @@
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 
-#include "common/diag_log.h"
 #include "common/alignment.h"
+#include "common/diag_log.h"
+#include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/perf_counters.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -36,14 +37,15 @@ static constexpr auto ARENA_USAGE =
     vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
     vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 
-std::optional<u32> FindMemoryType(const vk::PhysicalDeviceMemoryProperties& properties,
-                                  vk::MemoryPropertyFlags wanted, u32 memory_type_bits) {
+static std::optional<u32> FindMemoryType(const vk::PhysicalDeviceMemoryProperties& properties,
+                                         vk::MemoryPropertyFlags wanted, u32 memory_type_bits,
+                                         vk::MemoryPropertyFlags excluded = {}) {
     for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
         if (((memory_type_bits >> i) & 1) == 0) {
             continue;
         }
         const auto flags = properties.memoryTypes[i].propertyFlags;
-        if ((flags & wanted) == wanted) {
+        if ((flags & wanted) == wanted && !(flags & excluded)) {
             return i;
         }
     }
@@ -111,10 +113,13 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     block_shift = std::bit_width(block_size) - 1;
     blocks_per_arena_page = ARENA_PAGE_SIZE / block_size;
     blocks_per_arena_page_shift = ARENA_PAGE_BITS - block_shift;
-    arena_memory_type_index =
-        FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
-                       reqs.memoryTypeBits)
-            .value();
+    const auto& properties = instance.GetMemoryProperties();
+    constexpr auto local = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto device_type = FindMemoryType(properties, local, reqs.memoryTypeBits);
+    const auto host_type = FindMemoryType(properties, vk::MemoryPropertyFlagBits::eHostVisible,
+                                          reqs.memoryTypeBits, local);
+    ASSERT_MSG(device_type || host_type, "No compatible memory type for sparse buffers");
+    arena_memory_type_index = device_type ? *device_type : *host_type;
 
     const u64 bda_pagetable_size =
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
@@ -515,12 +520,32 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
     };
-    const vk::MemoryAllocateInfo alloc_info = {
+    vk::MemoryAllocateInfo alloc_info = {
         .pNext = &alloc_flags,
-        .allocationSize = resident_blocks << block_shift,
+        .allocationSize = static_cast<u64>(resident_blocks) << block_shift,
         .memoryTypeIndex = arena_memory_type_index,
     };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    const auto device = instance.GetDevice();
+    auto allocation = device.allocateMemory(alloc_info);
+    if (allocation.result == vk::Result::eErrorOutOfDeviceMemory) {
+        const auto requirements = device.getBufferMemoryRequirements(arena->Handle());
+        const auto fallback =
+            FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eHostVisible,
+                           requirements.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal);
+        if (fallback && *fallback != arena_memory_type_index) {
+            if (!warned_host_fallback) {
+                LOG_WARNING(Render,
+                            "Sparse buffer allocation exhausted device memory, retrying on host "
+                            "heap (type {})",
+                            *fallback);
+                warned_host_fallback = true;
+            }
+            alloc_info.memoryTypeIndex = *fallback;
+            allocation = device.allocateMemory(alloc_info);
+        }
+    }
+    const auto device_memory =
+        Vulkan::Check<"allocate sparse buffer memory">(std::move(allocation));
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
