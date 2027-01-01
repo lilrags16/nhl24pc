@@ -39,14 +39,14 @@ void Semaphore::Refresh() {
 
 vk::Result Semaphore::TryRefresh() {
     u64 this_tick{};
-    u64 counter{};
+    uint64_t counter{};
     do {
         this_tick = gpu_tick.load(std::memory_order_acquire);
-        auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
+        const auto counter_result =
+            instance.GetDevice().getSemaphoreCounterValue(*semaphore, &counter);
         if (counter_result != vk::Result::eSuccess) {
             return counter_result;
         }
-        counter = cntr;
         if (counter < this_tick) {
             return vk::Result::eSuccess;
         }
