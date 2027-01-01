@@ -82,9 +82,10 @@ this repository. To use another binary or output path:
 Extract the archive somewhere writable. Keep its `nhl24`, Python scripts and `user/` directory
 together.
 
-The workflow's prebuilt artifact is named `nhl24-pc-ubuntu-24.04-x64-...` because Ubuntu 24.04 is its
-binary compatibility baseline. Build from source for older distributions. `BUILD-INFO.txt` inside the
-archive records the exact source commit and required glibc/libstdc++ symbol versions.
+The `shad-core` workflow builds `nhl24-pc-debian-12-x64-...` on Debian 12 with Clang 19 and
+CMake 3.31.10. It checks the emulator and bundled libraries against the Debian 12 runtime limits
+of `GLIBC_2.36` and `GLIBCXX_3.4.30`. Check `BUILD-INFO.txt` inside the archive for the source
+commit and required symbol versions. Older distributions may need a local build.
 
 ## AppImage
 
@@ -120,8 +121,8 @@ To build an AppImage after compiling `build/nhl24`, install `python3-tk`, `curl`
 ```
 
 The packager downloads pinned linuxdeploy, appimagetool and AppImage runtime releases and verifies
-their published SHA-256 hashes. Like the tar package, the workflow AppImage uses Ubuntu 24.04 as its
-binary compatibility baseline.
+their published SHA-256 hashes. The workflow AppImage uses the same Debian 12 baseline as the
+portable archive. The host still needs a compatible Vulkan driver.
 
 ## Install and play
 
@@ -178,7 +179,10 @@ The Weak PC preset also switches it off. The first launch after a shader cache c
 
 On a display up to 1280×800, first install and the Weak PC preset select 720p and 60 FPS.
 This is a frame limit. Actual performance depends on the hardware and the game.
-Reinstalling preserves saved launcher preferences.
+Reinstalling preserves saved launcher preferences. The installer checks the executable and game
+metadata before replacing a nonempty `game/` or `game-UPDATE/` directory. If it reports an
+incomplete or unknown installation, move that directory aside and keep it until you have verified
+the new install.
 
 The portable archive places the game under `game/`, the update under `game-UPDATE/`, and
 saves/configuration under `user/`. Those same folders live under the AppImage data directory described
@@ -186,12 +190,17 @@ above. The first launch can stutter or remain black for several minutes while sh
 
 By default, saves are in `user/home/<user ID>/savedata/<title ID>/<slot>/`. When a game
 requests a backup, the emulator verifies a staged copy before replacing `sce_backup/` inside
-the slot. Restoration can temporarily require space for two copies of the backup. Close the
-game before copying the entire title folder to a separate drive.
+the slot. If `sce_sdmemory/memory.dat` is missing or empty, the emulator can recover it from a
+complete backup. It restores a short file only if its contents match the start of that backup.
+Restoration can temporarily require space for two copies of the backup. Close the game before
+copying the entire title folder to a separate drive.
 
-With pipeline caching enabled, compatible drivers can store a warmup snapshot in
-`user/cache/<title ID>.vkcache`. The emulator skips incompatible snapshots. Warmup uses up
-to four workers. Set `NHLPORT_PIPELINE_THREADS=1` before launch to troubleshoot with one worker.
+With pipeline caching enabled, supported drivers can save `user/cache/<title ID>.vkcache`
+after warmup and again on normal exit if new pipelines were compiled. The emulator skips
+incompatible snapshots and can recompile missing or truncated shaders as needed. Warmup uses
+up to four workers. Set `NHLPORT_PIPELINE_THREADS=1` before launch to troubleshoot with one worker.
+Close the game normally to finish writing the cache. Updating a ZIP cache may temporarily
+require space for a second copy.
 
 Logs are stored in `user/log/`:
 

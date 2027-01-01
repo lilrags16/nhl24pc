@@ -184,6 +184,10 @@ RTX 5060: 51 fps in play, 60 fps in menus; the heaviest cutscenes run at 20–30
 
 ### Linux
 
+The experimental `shad-core` branch builds its AppImage and portable archive on Debian 12.
+See the [Linux guide](docs/linux/LINUX.md) for compatibility and cache recovery details.
+The upstream v0.9.5 downloads below retain their original Ubuntu 24.04 baseline.
+
 Download `NHL24-PC-v0.9.5-x86_64.AppImage` from the [latest release](https://github.com/HajDEO/nhl24pc/releases/latest),
 make it executable and run it:
 
