@@ -3,13 +3,13 @@
 
 #pragma once
 
-#include "common/path_util.h"
-#include "common/singleton.h"
-#include "common/types.h"
-
+#include <filesystem>
 #include <functional>
-#include <thread>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
+#include "common/types.h"
 
 namespace Storage {
 
@@ -20,18 +20,16 @@ enum class BlobType : u32 {
     ShaderProfile,
 };
 
+std::filesystem::path TitleCachePath();
+
 class DataBase {
 public:
-    static DataBase& Instance() {
-        return *Common::Singleton<DataBase>::Instance();
-    }
+    static DataBase& Instance();
 
     void Open();
     void Close();
     void Reset();
-    [[nodiscard]] bool IsOpened() const {
-        return opened;
-    }
+    [[nodiscard]] bool IsOpened() const;
     void FinishPreload();
 
     bool Save(BlobType type, const std::string& name, std::vector<u8>&& data);
@@ -43,9 +41,12 @@ public:
     void ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func);
 
 private:
-    std::jthread io_worker{};
-    std::filesystem::path cache_path{};
-    bool opened{};
+    struct Session;
+    DataBase() = default;
+
+    // During preload each pipeline key can trigger nested shader reads.
+    mutable std::recursive_mutex mutex;
+    std::unique_ptr<Session> session;
 };
 
 } // namespace Storage
