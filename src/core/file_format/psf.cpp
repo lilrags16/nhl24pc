@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <ranges>
 
@@ -38,11 +39,13 @@ bool PSF::Open(const std::filesystem::path& filepath) {
     }
 
     const u64 psfSize = file.GetSize();
-    ASSERT_MSG(psfSize != 0, "SFO file at {} is empty!", filepath.string());
+    if (psfSize < sizeof(PSFHeader)) {
+        return false;
+    }
     std::vector<u8> psf(psfSize);
-    file.Seek(0);
-    file.Read(psf);
-    file.Close();
+    if (!file.Seek(0) || std::fread(psf.data(), 1, psf.size(), file.file) != psf.size()) {
+        return false;
+    }
     return Open(psf);
 }
 
@@ -57,13 +60,11 @@ bool PSF::Open(const std::unique_ptr<Core::FileSys::IFile>& file) {
 bool PSF::Open(const std::vector<u8>& psf_buffer) {
     const u8* psf_data = psf_buffer.data();
 
-    entry_list.clear();
-    map_binaries.clear();
-    map_strings.clear();
-    map_integers.clear();
-
     // Parse file contents
     PSFHeader header{};
+    if (psf_buffer.size() < sizeof(header)) {
+        return false;
+    }
     std::memcpy(&header, psf_data, sizeof(header));
 
     if (header.magic != PSF_MAGIC) {
@@ -75,37 +76,62 @@ bool PSF::Open(const std::vector<u8>& psf_buffer) {
         return false;
     }
 
+    const size_t keys = header.key_table_offset;
+    const size_t values = header.data_table_offset;
+    if (sizeof(header) + sizeof(PSFRawEntry) * header.index_table_entries > keys || keys > values ||
+        values > psf_buffer.size()) {
+        return false;
+    }
+    PSF parsed;
+    parsed.last_write = last_write;
     for (u32 i = 0; i < header.index_table_entries; i++) {
         PSFRawEntry raw_entry{};
         std::memcpy(&raw_entry, psf_data + sizeof(PSFHeader) + i * sizeof(PSFRawEntry),
                     sizeof(raw_entry));
 
-        Entry& entry = entry_list.emplace_back();
-        entry.key = std::string{(char*)(psf_data + header.key_table_offset + raw_entry.key_offset)};
+        const size_t key_offset = keys + raw_entry.key_offset;
+        const size_t data_offset = values + raw_entry.data_offset;
+        const size_t length = raw_entry.param_len;
+        if (key_offset >= values || data_offset > psf_buffer.size() ||
+            length > raw_entry.param_max_len ||
+            raw_entry.param_max_len > psf_buffer.size() - data_offset) {
+            return false;
+        }
+        const auto* key = reinterpret_cast<const char*>(psf_data + key_offset);
+        const auto* end = static_cast<const char*>(std::memchr(key, 0, values - key_offset));
+        if (!end || key == end) {
+            return false;
+        }
+        Entry& entry = parsed.entry_list.emplace_back();
+        entry.key.assign(key, end);
         entry.param_fmt = static_cast<PSFEntryFmt>(raw_entry.param_fmt.Raw());
         entry.max_len = raw_entry.param_max_len;
 
-        const u8* data = psf_data + header.data_table_offset + raw_entry.data_offset;
+        const u8* data = psf_data + data_offset;
 
         switch (entry.param_fmt) {
         case PSFEntryFmt::Binary: {
-            std::vector<u8> value(raw_entry.param_len);
-            std::memcpy(value.data(), data, raw_entry.param_len);
-            map_binaries.emplace(i, std::move(value));
+            parsed.map_binaries.try_emplace(i, data, data + length);
         } break;
         case PSFEntryFmt::Text: {
-            std::string c_str{reinterpret_cast<const char*>(data)};
-            map_strings.emplace(i, std::move(c_str));
+            if (length == 0 || !std::memchr(data, 0, length)) {
+                return false;
+            }
+            parsed.map_strings.try_emplace(i, reinterpret_cast<const char*>(data));
         } break;
         case PSFEntryFmt::Integer: {
-            ASSERT_MSG(raw_entry.param_len == sizeof(s32), "PSF integer entry size mismatch");
-            s32 integer = *(s32*)data;
-            map_integers.emplace(i, integer);
+            if (length != sizeof(s32)) {
+                return false;
+            }
+            s32 integer;
+            std::memcpy(&integer, data, sizeof(integer));
+            parsed.map_integers.emplace(i, integer);
         } break;
         default:
-            UNREACHABLE_MSG("Unknown PSF entry format");
+            return false;
         }
     }
+    *this = std::move(parsed);
     return true;
 }
 
@@ -199,28 +225,25 @@ void PSF::Encode(std::vector<u8>& psf_buffer) const {
 
 std::optional<std::span<const u8>> PSF::GetBinary(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Binary) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Binary);
     return std::span{map_binaries.at(index)};
 }
 
 std::optional<std::string_view> PSF::GetString(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Text) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Text);
     return std::string_view{map_strings.at(index)};
 }
 
 std::optional<s32> PSF::GetInteger(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Integer) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Integer);
     return map_integers.at(index);
 }
 
