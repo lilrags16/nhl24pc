@@ -48,20 +48,18 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
-    u32 max_samplers = instance.GetMaxSamplerAllocationCount();
+    const u32 max_samplers = std::min(MAX_SAMPLERS, instance.GetMaxSamplerAllocationCount());
     trigger_gc_samplers = max_samplers * 3 / 4;
     pressure_gc_samplers = max_samplers * 7 / 8;
     critical_gc_samplers = max_samplers * 15 / 16;
+}
 
-    // Set up garbage collection parameters.
-    if (!instance.CanReportMemoryUsage()) {
-        trigger_gc_memory = 0;
-        pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
-        critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
+void TextureCache::UpdateMemoryThresholds(u64 budget) {
+    if (budget == gc_budget || budget == 0) {
         return;
     }
-
-    const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
+    gc_budget = budget;
+    const s64 device_local_memory = static_cast<s64>(budget);
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
     const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
@@ -1170,7 +1168,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
                  i.resources.levels, i.resources.layers, u32(i.props.is_depth), i.guest_address,
                  i.guest_size, static_cast<u32>(i.tile_mode)));
     }
-    total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
+    guest_image_bytes.fetch_add(Common::AlignUp<u64>(image.info.guest_size, 1024),
+                                std::memory_order_relaxed);
     image_lru_cache.Insert(image, gc_tick);
     const auto& info = image.info;
     ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
@@ -1212,7 +1211,8 @@ void TextureCache::UnregisterImage(ImageId image_id) {
         stale_aliases.erase(image_id);
     }
     image_lru_cache.Free(image);
-    total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
+    guest_image_bytes.fetch_sub(Common::AlignUp<u64>(image.info.guest_size, 1024),
+                                std::memory_order_relaxed);
     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
         const auto page_it = page_table.find(page);
         ASSERT_MSG(page_it, "Unregistering unregistered page={:#x}", page << Traits::PAGE_BITS);
@@ -1304,39 +1304,31 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
+    u64 usage = guest_image_bytes.load(std::memory_order_relaxed);
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
+        const auto [used, budget] = instance.QueryMemoryUsage();
+        const auto limit = instance.GetTotalMemoryBudget();
+        if (budget != 0) {
+            UpdateMemoryThresholds(limit == 0 ? budget : std::min(limit, budget));
+            usage = used;
+        }
     }
-    if (total_used_memory < trigger_gc_memory) {
+    if (usage < trigger_gc_memory) {
         return;
     }
-    bool pressured = false;
-    bool aggresive = false;
-    u64 ticks_to_destroy = 0;
-    size_t num_deletions = 0;
 
-    const auto configure = [&](bool allow_aggressive) {
-        pressured = total_used_memory >= pressure_gc_memory;
-        aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
-        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
-        num_deletions = aggresive ? 40 : pressured ? 20 : 10;
-    };
-    const auto clean_up = [&](Image& image) {
-        if (num_deletions == 0) {
-            return true;
-        }
+    const bool pressured = usage >= pressure_gc_memory;
+    const bool critical = usage >= critical_gc_memory;
+    const u64 min_age = critical ? 16 : pressured ? 80 : 160;
+    if (gc_tick < min_age) {
+        return;
+    }
+    size_t remaining = critical ? 40 : pressured ? 20 : 10;
+    image_lru_cache.ForEachItemBelow(gc_tick - min_age, [&](Image& image) {
         const bool download = image.SafeToDownload();
-        const bool tiled = image.info.IsTiled();
-        if (tiled && download) {
-            // This is a workaround for now. We can't handle non-linear image downloads.
+        if (download && (!pressured || image.info.IsTiled())) {
             return false;
         }
-        if (download && !pressured) {
-            return false;
-        }
-        --num_deletions;
-        const auto image_id = slot_images.GetSlotId(image);
         if (download) {
             const auto staging = RecordDownload(image, true);
             scheduler.DeferOperation([this, address = image.info.guest_address, staging] {
@@ -1345,30 +1337,9 @@ void TextureCache::GarbageCollectImages() {
             });
         }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
-        FreeImage(image_id);
-        if (total_used_memory < critical_gc_memory) {
-            if (aggresive) {
-                num_deletions >>= 2;
-                aggresive = false;
-                return false;
-            }
-            if (pressured && total_used_memory < pressure_gc_memory) {
-                num_deletions >>= 1;
-                pressured = false;
-            }
-        }
-        return false;
-    };
-
-    // Try to remove anything old enough and not high priority.
-    configure(false);
-    image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
-
-    if (total_used_memory >= critical_gc_memory) {
-        // If we are still over the critical limit, run an aggressive GC
-        configure(true);
-        image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
-    }
+        FreeImage(slot_images.GetSlotId(image));
+        return --remaining == 0;
+    });
 }
 
 void TextureCache::NoteStaleAlias(ImageId image_id) {
@@ -1404,43 +1375,24 @@ void TextureCache::CollectStaleAliases() {
 }
 
 void TextureCache::GarbageCollectSamplers() {
-    total_used_samplers = samplers.size();
-    if (total_used_samplers < trigger_gc_samplers) {
+    const auto count = samplers.size();
+    if (count < trigger_gc_samplers) {
         return;
     }
-    bool pressured = false;
-    bool aggresive = false;
-    u64 ticks_to_destroy = 0;
-    size_t num_deletions = 0;
-
-    const auto configure = [&](bool allow_aggressive) {
-        pressured = total_used_samplers >= pressure_gc_samplers;
-        aggresive = allow_aggressive && total_used_samplers >= critical_gc_samplers;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
-        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
-        num_deletions = aggresive ? 40 : pressured ? 20 : 10;
-    };
-    const auto clean_up = [&](Sampler& sampler) {
-        if (num_deletions == 0) {
-            return true;
-        }
-        --num_deletions;
+    const bool pressured = count >= pressure_gc_samplers;
+    const bool critical = count >= critical_gc_samplers;
+    const u64 min_age = critical ? 16 : pressured ? 80 : 160;
+    if (gc_tick < min_age) {
+        return;
+    }
+    size_t remaining = critical ? 40 : pressured ? 20 : 10;
+    sampler_lru_cache.ForEachItemBelow(gc_tick - min_age, [&](Sampler& sampler) {
         sampler_lru_cache.Free(sampler);
         samplers.erase(sampler.hash);
         const auto sampler_id = slot_samplers.GetSlotId(sampler);
-        slot_samplers.Erase(sampler_id);
-        return false;
-    };
-
-    // Try to remove anything old enough and not high priority.
-    configure(false);
-    sampler_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
-
-    if (total_used_samplers >= critical_gc_samplers) {
-        // If we are still over the critical limit, run an aggressive GC
-        configure(true);
-        sampler_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
-    }
+        scheduler.DeferOperation([this, sampler_id] { slot_samplers.Erase(sampler_id); });
+        return --remaining == 0;
+    });
 }
 
 void TextureCache::RunGarbageCollector() {

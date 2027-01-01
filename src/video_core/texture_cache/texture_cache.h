@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 #include <absl/container/flat_hash_map.h>
@@ -114,9 +115,10 @@ public:
     /// next use like any CPU write, but are never promoted to the per-frame streamed upload.
     void InvalidateMemory(VAddr addr, size_t size, bool from_cp = false);
 
-    /// nhlport: (host bytes held by images, live image count) for the diagnostic log.
+    /// Estimated image footprint in guest bytes and number of registered images.
     std::pair<u64, u64> GetDiagUsage() const {
-        return {total_used_memory, VideoCore::Perf::tc_images.load(std::memory_order_relaxed)};
+        return {guest_image_bytes.load(std::memory_order_relaxed),
+                VideoCore::Perf::tc_images.load(std::memory_order_relaxed)};
     }
 
     /// Marks an image as dirty if it exists at the provided address.
@@ -400,6 +402,7 @@ private:
         DeleteImage(image_id);
     }
 
+    void UpdateMemoryThresholds(u64 budget);
     void GarbageCollectImages();
     void GarbageCollectSamplers();
 
@@ -426,11 +429,11 @@ private:
     absl::flat_hash_set<ImageId> download_images;
     std::mutex stale_aliases_mutex;
     absl::flat_hash_set<ImageId> stale_aliases;
-    u64 total_used_memory = 0;
+    std::atomic<u64> guest_image_bytes{};
+    u64 gc_budget = 0;
     u64 trigger_gc_memory = 0;
-    u64 pressure_gc_memory = 0;
-    u64 critical_gc_memory = 0;
-    u64 total_used_samplers = 0;
+    u64 pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
+    u64 critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;

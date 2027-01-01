@@ -814,7 +814,7 @@ std::string MemoryLine(State& s, const ProcMem& pm, u64 pf_delta, double interva
     }
     if (host) {
         const auto [bytes, images] = host();
-        out += fmt::format(" | texture cache {} MB in {} images", bytes >> 20, images);
+        out += fmt::format(" | texture cache {} MB guest in {} images", bytes >> 20, images);
     }
     return out;
 }
