@@ -99,6 +99,10 @@ ln -s ../../AppRun "$APPDIR/usr/bin/nhl24-pc"
 install -m755 "$PYTHON" "$APPDIR/usr/bin/python3"
 cp -a "$PY_STDLIB" "$APPDIR/usr/lib/"
 PY_BASENAME=$(basename "$PY_STDLIB")
+sitecustomize="$APPDIR/usr/lib/$PY_BASENAME/sitecustomize.py"
+if [ -L "$sitecustomize" ]; then
+    rm "$sitecustomize"
+fi
 rm -rf "$APPDIR/usr/lib/$PY_BASENAME/tkinter"
 cp -a "$TKINTER_PACKAGE" "$APPDIR/usr/lib/$PY_BASENAME/tkinter"
 mkdir -p "$APPDIR/usr/lib/$PY_BASENAME/lib-dynload"
@@ -112,14 +116,6 @@ mkdir -p "$APPDIR/usr/share/tcltk"
 cp -a "$TCL_DIR" "$TK_DIR" "$APPDIR/usr/share/tcltk/"
 ln -s "$(basename "$TCL_DIR")" "$APPDIR/usr/share/tcltk/tcl"
 ln -s "$(basename "$TK_DIR")" "$APPDIR/usr/share/tcltk/tk"
-
-for copyright_file in /usr/share/doc/python3*/copyright /usr/share/doc/tcl*/copyright \
-                      /usr/share/doc/tk*/copyright; do
-    if [ -f "$copyright_file" ]; then
-        package_name=$(basename "$(dirname "$copyright_file")")
-        install -m644 "$copyright_file" "$APPDIR/usr/share/doc/nhl24pc/${package_name}-copyright"
-    fi
-done
 
 download_tool() {
     url=$1
@@ -155,6 +151,26 @@ deploy_args=(--appdir "$APPDIR" --executable "$APPDIR/usr/bin/nhl24"
              --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/nhl24-pc.png")
 
 APPIMAGE_EXTRACT_AND_RUN=1 "$LINUXDEPLOY_BIN" "${deploy_args[@]}"
+
+if command -v dpkg-query >/dev/null 2>&1; then
+    # On merged-/usr systems linuxdeploy can miss files registered under /lib by dpkg.
+    runtime_paths=("$PYTHON" "$PY_STDLIB/os.py" "$PY_STDLIB/json/__init__.py"
+                   "$PY_STDLIB/distutils/archive_util.py" "$TKINTER_EXTENSION"
+                   "$TCL_DIR/init.tcl" "$TK_DIR/tk.tcl")
+    for library in "$APPDIR"/usr/lib/*.so*; do
+        runtime_paths+=("/lib/x86_64-linux-gnu/${library##*/}" "/usr/lib/x86_64-linux-gnu/${library##*/}")
+    done
+    while read -r package_name; do
+        notice="/usr/share/doc/$package_name/copyright"
+        if [ -f "$notice" ] && [ ! -f "$APPDIR$notice" ]; then
+            install -Dm644 "$notice" "$APPDIR$notice"
+        fi
+    done < <({ dpkg-query -S "${runtime_paths[@]}" 2>/dev/null || true; } | cut -d: -f1 | sort -u)
+    if [ -d /usr/share/common-licenses ]; then
+        cp -a /usr/share/common-licenses "$APPDIR/usr/share/"
+    fi
+fi
+
 mkdir -p "$(dirname "$OUT")"
 ARCH=x86_64 VERSION="$VERSION" APPIMAGE_EXTRACT_AND_RUN=1 \
     "$APPIMAGETOOL_BIN" --runtime-file "$RUNTIME_BIN" "$APPDIR" "$OUT"

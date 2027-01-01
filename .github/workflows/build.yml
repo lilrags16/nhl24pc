@@ -27,14 +27,46 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
     steps:
-    - uses: actions/checkout@v6
+    # Install Git before checkout so the minimal container can fetch recursive submodules.
+    - name: Install Debian 12 build dependencies
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          ca-certificates git curl file zstd ccache pkg-config build-essential \
+          clang-19 clang-tools-19 llvm-19 lld-19 ninja-build uuid-dev \
+          libasound2-dev libdbus-1-dev libdecor-0-dev libgles2-mesa-dev libglfw3-dev \
+          libopenal-dev libpulse-dev libudev-dev libwayland-dev libx11-dev \
+          libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxkbcommon-dev \
+          libxrandr-dev libxss-dev libxtst-dev python3-tk desktop-file-utils \
+          appstream xvfb xauth fonts-dejavu-core
+        echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+
+    # Bookworm's CMake 3.25 predates the bundled OpenAL Soft build requirements.
+    - name: Install CMake 3.31.10
+      run: |
+        curl -fsSL --retry 3 https://github.com/Kitware/CMake/releases/download/v3.31.10/cmake-3.31.10-linux-x86_64.tar.gz -o /tmp/cmake.tar.gz
+        echo '3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7  /tmp/cmake.tar.gz' | sha256sum -c -
+        tar -C /opt -xzf /tmp/cmake.tar.gz
+        echo /opt/cmake-3.31.10-linux-x86_64/bin >> "$GITHUB_PATH"
+
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         submodules: recursive
+        persist-credentials: false
 
     - name: Get date and git hash
       id: vars
       run: |
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
         echo "date=$(date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
         echo "shorthash=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -46,53 +78,38 @@ jobs:
         done
         sh -n docs/linux/appimage/AppRun
 
-    - name: Add LLVM repository
-      run: |
-        sudo install -d -m 0755 /etc/apt/keyrings
-        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
-        echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list
-
-    - name: Install build dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          build-essential clang-19 clang-tools-19 cmake mold ninja-build uuid-dev \
-          libasound2-dev libdecor-0-dev libgles2-mesa-dev libglfw3-dev \
-          libopenal-dev libpulse-dev libudev-dev libwayland-dev libx11-dev \
-          libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxkbcommon-dev \
-          libxrandr-dev libxss-dev libxtst-dev python3-tk desktop-file-utils appstream curl xvfb
-
     - name: Cache CMake build
       uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       env:
-        cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
+        cache-name: debian-12-clang-19-nhl24-cache-cmake-build
       with:
+        install: 'no'
         max-size: 1G
         key: ${{ env.cache-name }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
 
     - name: Configure CMake
       run: >-
-        cmake --fresh -G Ninja -B "${{ github.workspace }}/build"
+        cmake --fresh -G Ninja -B "$GITHUB_WORKSPACE/build"
         -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON
         -DCMAKE_C_COMPILER=clang-19
         -DCMAKE_CXX_COMPILER=clang++-19
         -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
-        -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold
-        -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold
+        -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+        -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld
         -DCMAKE_C_COMPILER_LAUNCHER=ccache
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
     - name: Build nhl24
-      run: cmake --build "${{ github.workspace }}/build" --config "${{ env.BUILD_TYPE }}" --parallel "$(nproc)"
+      run: cmake --build "$GITHUB_WORKSPACE/build" --config "${{ env.BUILD_TYPE }}" --parallel "$(nproc)"
 
     - name: Package Linux archive
       id: package
       run: |
         version=$(sed -n 's/^#define NHLPORT_VERSION "\([^"]*\)"/\1/p' src/common/port_version.h)
-        archive="${{ github.workspace }}/NHL24-PC-Linux-v${version}.tar.gz"
+        archive="$GITHUB_WORKSPACE/NHL24-PC-Linux-v${version}.tar.gz"
         NHL24_SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-          ./docs/linux/make-linux-repack.sh "${{ github.workspace }}/build/nhl24" "$archive"
+          ./docs/linux/make-linux-repack.sh "$GITHUB_WORKSPACE/build/nhl24" "$archive"
         package_dir=$(mktemp -d)
         trap 'rm -rf "$package_dir"' EXIT
         tar -C "$package_dir" -xzf "$archive"
@@ -114,19 +131,13 @@ jobs:
         test "$launcher_status" -eq 124
         echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
-    - name: Upload Linux artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: nhl24-pc-ubuntu-24.04-x64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
-        path: ${{ steps.package.outputs.archive }}
-
     - name: Package AppImage
       id: appimage
       run: |
         version=$(sed -n 's/^#define NHLPORT_VERSION "\([^"]*\)"/\1/p' src/common/port_version.h)
-        image="${{ github.workspace }}/NHL24-PC-v${version}-x86_64.AppImage"
+        image="$GITHUB_WORKSPACE/NHL24-PC-v${version}-x86_64.AppImage"
         NHL24_SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-          ./docs/linux/make-linux-appimage.sh "${{ github.workspace }}/build/nhl24" "$image"
+          ./docs/linux/make-linux-appimage.sh "$GITHUB_WORKSPACE/build/nhl24" "$image"
         echo "image=$image" >> "$GITHUB_OUTPUT"
 
     - name: Smoke-test AppImage
@@ -159,22 +170,32 @@ jobs:
         test -x squashfs-root/AppRun
         test -x squashfs-root/usr/bin/nhl24
         test -x squashfs-root/usr/bin/python3
+        readelf --version-info "$GITHUB_WORKSPACE/build/nhl24" squashfs-root/usr/bin/{nhl24,python3} > symbols.txt
+        find squashfs-root/usr/lib -type f -name '*.so*' -exec readelf --version-info {} + >> symbols.txt
+        for limit in GLIBC_2.36 GLIBCXX_3.4.30; do
+          required=$(grep -o "${limit%_*}_[0-9][0-9.]*" symbols.txt | sort -Vu | tail -1)
+          echo "Highest required symbol version is $required (limit $limit)"
+          dpkg --compare-versions "${required#*_}" le "${limit#*_}"
+        done
         desktop-file-validate squashfs-root/io.github.hajdeo.nhl24pc.desktop
         appstreamcli validate --no-net \
           squashfs-root/usr/share/metainfo/io.github.hajdeo.nhl24pc.metainfo.xml
-        LD_LIBRARY_PATH="$scratch/squashfs-root/usr/lib" \
-          ldd squashfs-root/usr/bin/nhl24 > "$scratch/nhl24-ldd.txt"
-        ! grep -q 'not found' "$scratch/nhl24-ldd.txt"
-        LD_LIBRARY_PATH="$scratch/squashfs-root/usr/lib" \
-          ldd squashfs-root/usr/bin/python3 > "$scratch/python-ldd.txt"
-        ! grep -q 'not found' "$scratch/python-ldd.txt"
         tkinter=$(find squashfs-root/usr/lib -type f -name '_tkinter*.so' -print -quit)
         test -n "$tkinter"
-        LD_LIBRARY_PATH="$scratch/squashfs-root/usr/lib" ldd "$tkinter" > "$scratch/tkinter-ldd.txt"
-        ! grep -q 'not found' "$scratch/tkinter-ldd.txt"
+        LD_LIBRARY_PATH="$scratch/squashfs-root/usr/lib" \
+          ldd squashfs-root/usr/bin/{nhl24,python3} "$tkinter" > dependencies.txt 2>&1
+        if grep 'not found' dependencies.txt; then
+          exit 1
+        fi
+
+    - name: Upload Linux artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: nhl24-pc-debian-12-x64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
+        path: ${{ steps.package.outputs.archive }}
 
     - name: Upload AppImage artifact
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: nhl24-pc-appimage-x86_64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
         path: ${{ steps.appimage.outputs.image }}
