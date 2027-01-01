@@ -4,9 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
-#include <zlib.h>
 #include <fmt/format.h>
+#include <zlib.h>
 #include "common/io_file.h"
 #include "core/file_format/pkg.h"
 #include "core/file_format/pkg_type.h"
@@ -50,8 +51,7 @@ bool PKG::Open(const std::filesystem::path& filepath, std::string& failreason) {
     }
     pkgSize = file.GetSize();
 
-    file.Read(pkgheader);
-    if (pkgheader.magic != 0x7F434E54) {
+    if (!file.Read(pkgheader) || pkgheader.magic != 0x7F434E54) {
         failreason = "Not a PS4 package (bad magic)";
         return false;
     }
@@ -72,7 +72,7 @@ bool PKG::Open(const std::filesystem::path& filepath, std::string& failreason) {
 
     const u32 offset = pkgheader.pkg_table_entry_offset;
     const u32 n_files = pkgheader.pkg_table_entry_count;
-    if (!file.Seek(offset)) {
+    if (offset > pkgSize || n_files > (pkgSize - offset) / sizeof(PKGEntry) || !file.Seek(offset)) {
         failreason = "Failed to seek to PKG table entry offset";
         return false;
     }
@@ -90,12 +90,16 @@ bool PKG::Open(const std::filesystem::path& filepath, std::string& failreason) {
 
         if (GetEntryNameByType(entry.id) == "param.sfo") {
             sfo.clear();
-            if (!file.Seek(entry.offset)) {
+            if (entry.offset > pkgSize || entry.size > pkgSize - entry.offset ||
+                !file.Seek(entry.offset)) {
                 failreason = "Failed to seek to param.sfo offset";
                 return false;
             }
             sfo.resize(entry.size);
-            file.ReadRaw<u8>(sfo.data(), entry.size);
+            if (file.ReadRaw<u8>(sfo.data(), entry.size) != entry.size) {
+                failreason = "Incomplete param.sfo";
+                return false;
+            }
             file.Seek(current_pos);
         }
     }
@@ -103,9 +107,52 @@ bool PKG::Open(const std::filesystem::path& filepath, std::string& failreason) {
     return true;
 }
 
+static bool PrepareOutput(const std::filesystem::path& root, const std::filesystem::path& path,
+                          bool directory, std::string& reason) {
+    std::error_code ec;
+    auto current = root;
+    for (const auto& component : path.lexically_relative(root)) {
+        if (component == ".." || component.has_root_path()) {
+            reason = "Invalid output path";
+            return false;
+        }
+        current /= component;
+        const auto status = std::filesystem::symlink_status(current, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            reason = "Cannot inspect " + current.string();
+            return false;
+        }
+        if (std::filesystem::is_symlink(status)) {
+            reason = "Refusing to follow symlink " + current.string();
+            return false;
+        }
+    }
+    std::filesystem::create_directories(directory ? path : path.parent_path(), ec);
+    if (ec) {
+        reason = "Cannot create output directory for " + path.string();
+        return false;
+    }
+    return true;
+}
+
+static bool ReadDirent(std::span<const char> block, Dirent& entry) {
+    constexpr size_t header_size = offsetof(Dirent, name);
+    if (block.size() < header_size) {
+        return false;
+    }
+    std::memcpy(&entry, block.data(), std::min(block.size(), sizeof(entry)));
+    if (entry.ino == 0 || entry.entsize == 0) {
+        return true;
+    }
+    return entry.ino > 0 && entry.namelen > 0 && entry.namelen <= sizeof(entry.name) &&
+           entry.entsize > 0 && entry.entsize <= block.size() &&
+           header_size + entry.namelen <= entry.entsize;
+}
+
 bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::path& extract,
                   std::string& failreason) {
     extract_path = extract;
+    current_dir = extract;
     pkgpath = filepath;
     extractPaths.clear();
     fsTable.clear();
@@ -147,9 +194,6 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
         return false;
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories(extract_path / "sce_sys", ec);
-
     for (u32 i = 0; i < n_files; i++) {
         PKGEntry entry{};
         file.Read(entry.id);
@@ -164,14 +208,19 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
         const auto name = GetEntryNameByType(entry.id);
         const auto out_path = name.empty() ? extract_path / "sce_sys" / std::to_string(entry.id)
                                            : extract_path / "sce_sys" / name;
-        std::filesystem::create_directories(out_path.parent_path(), ec);
-
-        if (!file.Seek(entry.offset)) {
+        if (!PrepareOutput(extract_path, out_path, false, failreason)) {
+            return false;
+        }
+        if (entry.offset > pkgSize || entry.size > pkgSize - entry.offset ||
+            !file.Seek(entry.offset)) {
             failreason = "Failed to seek to PKG entry offset";
             return false;
         }
         std::vector<u8> data(entry.size);
-        file.ReadRaw<u8>(data.data(), entry.size);
+        if (file.ReadRaw<u8>(data.data(), entry.size) != entry.size) {
+            failreason = "Incomplete package entry";
+            return false;
+        }
 
         if (entry.id == 0x10) { // ENTRY_KEYS
             file.Seek(entry.offset);
@@ -198,15 +247,6 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
             }
         }
 
-        {
-            Common::FS::IOFile out(out_path, Common::FS::FileAccessMode::Create);
-            if (!out.IsOpen()) {
-                failreason = "Cannot write " + out_path.string();
-                return false;
-            }
-            out.WriteRaw<u8>(data.data(), data.size());
-        }
-
         // The np* entries are encrypted with the entry key; store them decrypted.
         if (entry.id == 0x400 || entry.id == 0x401 || entry.id == 0x402 || entry.id == 0x403) {
             const size_t rsize = entry.size;
@@ -222,8 +262,14 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
             crypto.ivKeyHASH256(concatenated_ivkey_dk3_, ivKey);
             crypto.aesCbcCfb128Decrypt(ivKey, data, decNp);
             decNp.resize(rsize);
-            Common::FS::IOFile out(out_path, Common::FS::FileAccessMode::Create);
-            out.Write(decNp);
+            data.swap(decNp);
+        }
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), data.size());
+        out.close();
+        if (!out) {
+            failreason = "Cannot write " + out_path.string();
+            return false;
         }
 
         file.Seek(current_pos);
@@ -260,11 +306,16 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
 
         PFSCHdr pfsChdr{};
         std::memcpy(&pfsChdr, pfsc.data(), sizeof(pfsChdr));
-        if (pfsChdr.block_sz2 <= 0) {
+        if (pfsChdr.block_sz2 <= 0 || pfsChdr.data_length < 0 || pfsChdr.block_offsets < 0 ||
+            static_cast<u64>(pfsChdr.block_offsets) > length - pfsc_offset) {
             failreason = "Invalid PFSC header";
             return false;
         }
         num_blocks = static_cast<u64>(pfsChdr.data_length / pfsChdr.block_sz2);
+        if (num_blocks + 1 > (length - pfsc_offset - pfsChdr.block_offsets) / sizeof(u64)) {
+            failreason = "Incomplete PFSC sector map";
+            return false;
+        }
         sectorMap.resize(num_blocks + 1); // 8 bytes, need extra 1 to get the last offset.
         for (u64 i = 0; i < num_blocks + 1; i++) {
             std::memcpy(&sectorMap[i], pfsc.data() + pfsChdr.block_offsets + i * 8, 8);
@@ -355,7 +406,10 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
         if (uroot_reached) {
             for (int k = 0; k < 0x10000; k += ent_size) {
                 Dirent dirent;
-                std::memcpy(&dirent, &decompressedData[k], sizeof(dirent));
+                if (!ReadDirent(std::span{decompressedData}.subspan(k), dirent)) {
+                    failreason = "Invalid PFS root entry";
+                    return false;
+                }
                 ent_size = dirent.entsize;
                 // The root listing ends with a zeroed entry (ino 0, or no entsize at all): that
                 // entry maps the uroot folder onto the extraction folder and ends the root phase.
@@ -379,14 +433,17 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
         if (dinode_reached) {
             for (int j = 0; j < 0x10000; j += ent_size) {
                 Dirent dirent;
-                std::memcpy(&dirent, &decompressedData[j], sizeof(dirent));
+                if (!ReadDirent(std::span{decompressedData}.subspan(j), dirent)) {
+                    failreason = "Invalid PFS directory entry";
+                    return false;
+                }
                 if (dirent.ino == 0 || dirent.entsize == 0) {
                     break;
                 }
 
                 ent_size = dirent.entsize;
                 auto& table = fsTable.emplace_back();
-                table.name = std::string(dirent.name, std::min<s32>(dirent.namelen, 511));
+                table.name.assign(dirent.name, dirent.namelen);
                 table.inode = dirent.ino;
                 table.type = dirent.type;
                 if (trace) {
@@ -402,11 +459,18 @@ bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::
                     auto it = extractPaths.find(table.inode);
                     current_dir = it != extractPaths.end() ? it->second : extract_path;
                 }
-                extractPaths[table.inode] = current_dir / std::filesystem::path(table.name);
-
                 if (table.type == PFS_FILE || table.type == PFS_DIR) {
-                    if (table.type == PFS_DIR) {
-                        std::filesystem::create_directories(extractPaths[table.inode], ec);
+                    if (table.inode >= iNodeBuf.size() || table.name == "." || table.name == ".." ||
+                        table.name.find_first_of("/\\:\r\n") != std::string::npos ||
+                        table.name.find('\0') != std::string::npos) {
+                        failreason = "Invalid PFS file or directory";
+                        return false;
+                    }
+                    auto& path = extractPaths[table.inode];
+                    path = current_dir / table.name;
+                    if (table.type == PFS_DIR &&
+                        !PrepareOutput(extract_path, path, true, failreason)) {
+                        return false;
                     }
                     if (table.type == PFS_FILE && table.inode < iNodeBuf.size() &&
                         iNodeBuf[table.inode].Blocks != 0) {
@@ -449,10 +513,11 @@ bool PKG::ExtractFiles(int index, std::string& failreason, const Progress& progr
     }
 
     const auto out_path = extractPaths[inode_number];
-    std::error_code ec;
-    std::filesystem::create_directories(out_path.parent_path(), ec);
-    Common::FS::IOFile inflated(out_path, Common::FS::FileAccessMode::Create);
-    if (!inflated.IsOpen()) {
+    if (!PrepareOutput(extract_path, out_path, false, failreason)) {
+        return false;
+    }
+    std::ofstream inflated(out_path, std::ios::binary);
+    if (!inflated) {
         failreason = "Cannot write " + out_path.string();
         return false;
     }
@@ -481,8 +546,11 @@ bool PKG::ExtractFiles(int index, std::string& failreason, const Progress& progr
             return false;
         }
 
-        pkgFile.Seek(fileOffset - previousData);
-        pkgFile.Read(pfsc);
+        if (!pkgFile.Seek(fileOffset - previousData) ||
+            pkgFile.Read(pfsc) < previousData + sectorSize) {
+            failreason = "Incomplete PFS sector in " + fsTable[index].name;
+            return false;
+        }
         crypto.decryptPFS(dataKey, tweakKey, pfsc, pfs_decrypted, currentSector1);
 
         compressedData.resize(sectorSize);
@@ -495,19 +563,20 @@ bool PKG::ExtractFiles(int index, std::string& failreason, const Progress& progr
             return false;
         }
 
-        size_decompressed += 0x10000;
-        u64 write_size = decompressedData.size();
-        if (j == nblocks - 1 && size_decompressed > bsize) {
-            // Drop the zero padding at the end of the file.
-            write_size = decompressedData.size() - (size_decompressed - bsize);
-        }
-        if (inflated.WriteRaw<u8>(decompressedData.data(), write_size) != write_size) {
+        const u64 write_size = std::min<u64>(decompressedData.size(), bsize - size_decompressed);
+        size_decompressed += write_size;
+        if (!inflated.write(decompressedData.data(), write_size)) {
             failreason = "Write failed for " + fsTable[index].name + " (disk full?)";
             return false;
         }
         if (progress && (j % 64 == 63 || j == nblocks - 1)) {
             progress(std::min(size_decompressed, bsize));
         }
+    }
+    inflated.close();
+    if (!inflated || size_decompressed != bsize) {
+        failreason = "Incomplete write for " + fsTable[index].name;
+        return false;
     }
     if (nblocks == 0 && progress) {
         progress(0);
