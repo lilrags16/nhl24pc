@@ -55,10 +55,22 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 }
 
 void TextureCache::UpdateMemoryThresholds(u64 budget) {
-    if (budget == gc_budget || budget == 0) {
+    if (budget == gc_budget) {
         return;
     }
     gc_budget = budget;
+    if (budget == 0) {
+        trigger_gc_memory = 0;
+        pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
+        critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
+        return;
+    }
+    if (budget < 1_GB) {
+        trigger_gc_memory = 0;
+        pressure_gc_memory = budget / 4;
+        critical_gc_memory = budget / 2;
+        return;
+    }
     const s64 device_local_memory = static_cast<s64>(budget);
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
@@ -1308,8 +1320,8 @@ void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
         const auto [used, budget] = instance.QueryMemoryUsage();
         const auto limit = instance.GetTotalMemoryBudget();
+        UpdateMemoryThresholds(limit == 0 ? budget : std::min(limit, budget));
         if (budget != 0) {
-            UpdateMemoryThresholds(limit == 0 ? budget : std::min(limit, budget));
             usage = used;
         }
     }
