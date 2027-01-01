@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # NHL 24 PC - native Linux launcher. Uses nhl24-linux.py for package installation,
 # game patches, emulator configuration and launching. Python 3.8+ with Tk 8.6.
-import importlib.util, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, zipfile
+import importlib.util, json, math, os, queue, re, shutil, signal, stat, subprocess, sys
+import tempfile, threading, time, zipfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 _spec = importlib.util.spec_from_file_location('nhlcore', os.path.join(HERE, 'nhl24-linux.py'))
@@ -77,7 +78,7 @@ T = {
               'Options', 'Touchpad', 'D-pad up', 'D-pad down', 'D-pad left', 'D-pad right', 'Left stick up', 'Left stick down',
               'Left stick left', 'Left stick right', 'Right stick up', 'Right stick down', 'Right stick left', 'Right stick right'],
     weakDone='Weak PC preset applied.\n{0}p, 60 FPS cap, FSR and stable mode on.\n\nPress PLAY.',
-    reportDone='Crash report saved:\n{0}\n\nAttach it to a GitHub issue and describe what you were doing when the game crashed.',
+    reportDone='Crash report saved:\n{0}\n\nReview the ZIP for personal information before sharing. Nothing was uploaded.',
     reportFail='Could not create the crash report: ',
     crashAsk='\n\nCreate a crash report (zip on the Desktop) to send to the author?',
     author='by {0}', video='Project repository', support='Support the author', supportTitle='Support the author',
@@ -139,7 +140,7 @@ T = {
               'Крестовина вправо', 'Левый стик вверх', 'Левый стик вниз', 'Левый стик влево', 'Левый стик вправо',
               'Правый стик вверх', 'Правый стик вниз', 'Правый стик влево', 'Правый стик вправо'],
     weakDone='Пресет «Слабый ПК» применён.\n{0}p, лимит 60 FPS, FSR и стабильный режим вкл.\n\nЖми ИГРАТЬ.',
-    reportDone='Отчёт о вылете сохранён:\n{0}\n\nПриложи его к issue на GitHub и опиши, что делал, когда игра вылетела.',
+    reportDone='Отчёт о вылете сохранён:\n{0}\n\nПеред отправкой проверь ZIP на наличие личных данных. Отчёт сохранён только на компьютере.',
     reportFail='Не удалось создать отчёт: ',
     crashAsk='\n\nСоздать отчёт о вылете (zip на рабочем столе), чтобы отправить автору?',
     author='by {0}', video='Репозиторий проекта', support='Поддержать автора', supportTitle='Поддержать автора',
@@ -262,6 +263,73 @@ def open_path(p):
 
 def desktop_dir():
     return core.desktop_dir() or os.path.expanduser('~')
+
+
+def report_text(path, limit, since=0):
+    # Reports use a fixed list of regular files. Skip links, pipes and old session logs.
+    try:
+        if os.path.realpath(path) != os.path.abspath(path) or not os.path.isfile(path):
+            return ''
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_mtime_ns < since:
+                return ''
+            if st.st_size <= limit:
+                data = f.read(limit)
+            elif path.endswith('.json'):
+                return ''
+            else:
+                header = f.readline(4096) if path.endswith('.csv') else b''
+                f.seek(st.st_size - limit + len(header))
+                tail = f.read(limit - len(header))
+                data = header + tail.partition(b'\n')[2] if header else tail
+            return data.decode('utf-8-sig', 'replace')
+    except OSError:
+        return ''
+
+
+def report_settings(name, data):
+    # Keep graphics/input options and offsets. Paths, account data and custom servers stay local.
+    try:
+        settings = json.loads(data)
+    except (ValueError, RecursionError):
+        return ''
+    if not isinstance(settings, dict):
+        return ''
+
+    def options(values, string_keys):
+        return {k: redact_report(v) if isinstance(v, str) else v for k, v in values.items()
+                if type(v) in (bool, int, float) or (k in string_keys and isinstance(v, str))}
+
+    if name == 'config.json':
+        sections = ('General', 'GPU', 'Vulkan', 'Input', 'Audio', 'Debug', 'Log')
+        settings = {k: options(v, ('present_mode', 'full_screen_mode')) for k, v in settings.items()
+                    if k in sections and isinstance(v, dict)}
+    elif name == 'launcher_settings.json':
+        settings = options({k: v for k, v in settings.items() if k in core.DEFAULT_SETTINGS}, core.DEFAULT_SETTINGS)
+    else:
+        offsets = settings.get('drs')
+        settings = {k: v for k, v in settings.items() if k in ('size', 'res') and type(v) is int}
+        if isinstance(offsets, list) and all(type(v) is int for v in offsets):
+            settings['drs'] = offsets
+    try:
+        return json.dumps(settings, indent=2, allow_nan=False)
+    except ValueError:
+        return ''
+
+
+def redact_report(text):
+    paths = {core.DATA_ROOT, os.path.expanduser('~'), core.ROOT, os.path.dirname(core.EMU),
+             os.environ.get('NHL24_DATA_ROOT', ''), os.path.dirname(os.environ.get('NHL24_APPIMAGE', ''))}
+    for path in sorted(paths, key=len, reverse=True):
+        if len(path) > 1:
+            text = text.replace(path, '<path>')
+    text = re.sub(r'/home/[^/\s"\']+', '<home>', text)
+    text = re.sub(r'(?i)(?<![\da-f])(?:[\da-f]{2}[:-]){5}[\da-f]{2}(?![\da-f])', '<mac>', text)
+    for user in {os.environ.get('USER'), os.environ.get('LOGNAME'), os.path.basename(os.path.expanduser('~'))}:
+        if user:
+            text = re.sub(r'(?<!\w)' + re.escape(user) + r'(?!\w)', '<user>', text)
+    return text
 
 
 # ---------------- drawing ----------------
@@ -666,6 +734,8 @@ def red_button(*a, **k):
 
 
 class App:
+    report_start = 0
+
     def __init__(self):
         self.root = tk.Tk(className='nhl24-launcher')
         self.root.withdraw()
@@ -1328,18 +1398,13 @@ class App:
 
     # ----- crash report: zip on the Desktop -----
     def make_report(self, code=0):
-        stamp = time.strftime('%Y%m%d_%H%M')
-        z = os.path.join(desktop_dir(), 'NHL24_crash_report_%s.zip' % stamp)
-        files = ['user/log/shad_log.txt', 'user/log/nhl24_diag.log', 'user/log/nhl24_threads.csv', 'user/log/linux_run.log',
-                 'user/config.json', 'user/launcher_settings.json', 'user/eboot_offsets.json']
-
-        def run(*cmd):
-            try:
-                return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
-            except Exception:
-                return ''
         info = ['NHL 24 PC crash report (Linux)  ' + time.strftime('%Y-%m-%d %H:%M'), 'Exit code: %s' % code,
                 'Game: %s v%s' % (self.sfo.get('TITLE_ID'), self.sfo.get('APP_VER'))]
+        resources = os.environ.get('NHL24_RESOURCE_ROOT') or core.ROOT
+        build = report_text(os.path.join(resources, 'BUILD-INFO.txt'), 4096)
+        revision = re.search(r'^Commit: ([0-9a-f]{40})\r?$', build, re.M)
+        if revision:
+            info.append('Build commit: ' + revision.group(1))
         try:
             st = os.stat(core.EMU)
             info.append('Emulator: %s %s %d' % (os.path.basename(core.EMU),
@@ -1363,20 +1428,23 @@ class App:
             info.append('GPU: ' + g)
         info.append('VRAM: %d GB' % core.vram_gb())
         info.append('Screen: %dx%d' % core.screen_size())
-        vk = run('vulkaninfo', '--summary')
-        if vk:
-            info += ['', '--- vulkaninfo --summary ---', vk]
-        info.append('Install path: ' + core.DATA_ROOT)
-        with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for f in files:
-                p = os.path.join(core.DATA_ROOT, f)
-                if os.path.isfile(p):
-                    try:
-                        zf.write(p, os.path.basename(p))
-                    except OSError:
-                        pass
-            zf.writestr('sysinfo.txt', '\n'.join(info) + '\n')
-        return z
+        logs = ['shad_log.txt', 'linux_run.log']
+        if self.set.get('diag'):
+            logs += ['nhl24_diag.log', 'nhl24_threads.csv', 'nhl24_frames.csv']
+        prefix = time.strftime('NHL24_crash_report_%Y%m%d_%H%M%S_')
+        with tempfile.NamedTemporaryFile(dir=desktop_dir(), prefix=prefix, suffix='.zip', delete=False) as out:
+            with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for name in logs:
+                    limit = (1 if name.endswith('.csv') else 4) << 20
+                    data = report_text(os.path.join(core.USER, 'log', name), limit, self.report_start)
+                    if data:
+                        zf.writestr(name, redact_report(data))
+                for name in ('config.json', 'launcher_settings.json', 'eboot_offsets.json'):
+                    data = report_settings(name, report_text(os.path.join(core.USER, name), 256 << 10))
+                    if data:
+                        zf.writestr(name, data)
+                zf.writestr('sysinfo.txt', redact_report('\n'.join(info) + '\n'))
+        return out.name
 
     def on_report(self, code=0):
         try:
@@ -1417,6 +1485,7 @@ class App:
                 env = core.prepare_launch(self.set)
                 os.makedirs(os.path.join(core.USER, 'log'), exist_ok=True)
                 with open(os.path.join(core.USER, 'log', 'linux_run.log'), 'w') as log:
+                    self.report_start = os.fstat(log.fileno()).st_mtime_ns
                     self.proc = subprocess.Popen(core.emulator_launch_args(), cwd=core.DATA_ROOT, env=env,
                                                  stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                                  pass_fds=(lock.fileno(),))
@@ -1489,14 +1558,8 @@ class App:
         log = os.path.join(core.USER, 'log', 'shad_log.txt')
 
         def tail(n):
-            try:
-                with open(log, 'rb') as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - n))
-                    return f.read().decode('utf-8', 'replace')
-            except OSError:
-                return ''
+            return report_text(log, n, self.report_start)
+
         end = tail(65536)[-4000:]
         L = self.L
         if code != 0 or '<Critical>' in end:
