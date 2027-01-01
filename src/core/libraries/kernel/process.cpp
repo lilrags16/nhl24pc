@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdlib>
+#include <SDL3/SDL_init.h>
 #include "common/diag_log.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
@@ -13,7 +16,11 @@
 
 namespace Libraries::Kernel {
 
-static s32 g_neo_mode = -1;
+static std::atomic_bool& NeoMode() {
+    static std::atomic_bool enabled{
+        EmulatorSettings.IsNeo() && Common::ElfInfo::Instance().GetPSFAttributes().support_neo_mode};
+    return enabled;
+}
 
 s32 PS4_SYSV_ABI sceKernelIsInSandbox() {
     return 1;
@@ -28,11 +35,7 @@ s32 PS4_SYSV_ABI sceKernelIsAuthenticNeo() {
 }
 
 s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
-    if (g_neo_mode == -1) {
-        g_neo_mode = EmulatorSettings.IsNeo() &&
-                     Common::ElfInfo::Instance().GetPSFAttributes().support_neo_mode;
-    }
-    return g_neo_mode;
+    return NeoMode().load(std::memory_order_relaxed);
 }
 
 s32 PS4_SYSV_ABI sceKernelSwitchToNeoMode(u32 flags) {
@@ -40,7 +43,7 @@ s32 PS4_SYSV_ABI sceKernelSwitchToNeoMode(u32 flags) {
     if (!EmulatorSettings.IsNeo()) {
         return ORBIS_KERNEL_ERROR_ENODEV;
     }
-    g_neo_mode = 1;
+    NeoMode().store(true, std::memory_order_relaxed);
     return 0;
 }
 
@@ -308,9 +311,11 @@ u32 PS4_SYSV_ABI posix_getuid() {
     return 1;
 }
 
-s32 PS4_SYSV_ABI exit(s32 status) {
-    UNREACHABLE_MSG("Exiting with status code {}", status);
-    return 0;
+[[noreturn]] void PS4_SYSV_ABI exit(s32 status) {
+    LOG_INFO(Lib_Kernel, "Guest exited with status {}", status);
+    SDL_RunOnMainThread(
+        [](void* data) { std::quick_exit(*static_cast<const s32*>(data)); }, &status, true);
+    std::quick_exit(status);
 }
 
 void RegisterProcess(Core::Loader::SymbolsResolver* sym) {
