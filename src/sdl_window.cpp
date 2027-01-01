@@ -332,7 +332,12 @@ void WindowSDL::WaitEvent() {
         for (int i = 3; i >= 0; i--) {
             if (controllers[i]->user_id != -1) {
                 UserManagement.LogoutUser(UserManagement.GetUserByID(controllers[i]->user_id));
+                Input::ResetGamepadInputs(i);
+                SDL_Gamepad* pad = controllers[i]->m_sdl_gamepad;
                 controllers[i]->DisconnectController();
+                if (pad) {
+                    SDL_CloseGamepad(pad);
+                }
                 controllers[i]->user_id = -1;
                 break;
             }
@@ -419,38 +424,26 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
 }
 
 void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
-    if (!controllers.RouteGamepadEvent(*event)) {
+    const auto slot = controllers.RouteGamepadEvent(*event);
+    if (!slot) {
         return;
     }
-    bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
-                      event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-    Input::InputEvent input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event);
-
-    // the touchpad button shouldn't be rebound to anything else,
-    // as it would break the entire touchpad handling
-    // You can still bind other things to it though
-    if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gbutton.which)]->Button(
-            OrbisPadButtonDataOffset::TouchPad, input_down);
-        return;
-    }
-
-    u8 gamepad;
-
+    auto* controller = controllers[*slot];
     switch (event->type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
+            controller->Button(OrbisPadButtonDataOffset::TouchPad, event->gbutton.down);
+            return;
+        }
+        break;
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
-        switch ((SDL_SensorType)event->gsensor.sensor) {
+        switch (static_cast<SDL_SensorType>(event->gsensor.sensor)) {
         case SDL_SENSOR_GYRO:
-            gamepad = controllers.GetGamepadIndexFromJoystickId(event->gsensor.which);
-            if (gamepad < 5) {
-                controllers[gamepad]->UpdateGyro(event->gsensor.data);
-            }
+            controller->UpdateGyro(event->gsensor.data);
             break;
         case SDL_SENSOR_ACCEL:
-            gamepad = controllers.GetGamepadIndexFromJoystickId(event->gsensor.which);
-            if (gamepad < 5) {
-                controllers[gamepad]->UpdateAcceleration(event->gsensor.data);
-            }
+            controller->UpdateAcceleration(event->gsensor.data);
             break;
         default:
             break;
@@ -459,20 +452,16 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which)]
-            ->SetTouchpadState(event->gtouchpad.finger,
-                               event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP, event->gtouchpad.x,
-                               event->gtouchpad.y);
+        controller->SetTouchpadState(event->gtouchpad.finger,
+                                     event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
+                                     event->gtouchpad.x, event->gtouchpad.y);
         return;
     default:
         break;
     }
 
-    // add/remove it from the list
-    bool inputs_changed = Input::UpdatePressedKeys(input_event);
-
-    if (inputs_changed) {
-        // update bindings
+    const auto input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event, *slot + 1);
+    if (Input::UpdatePressedKeys(input_event)) {
         Input::ActivateOutputsFromInputs();
     }
 }

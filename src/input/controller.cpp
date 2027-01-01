@@ -16,6 +16,7 @@
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
 #include "input/controller.h"
+#include "input/input_handler.h"
 
 namespace Input {
 
@@ -154,6 +155,9 @@ void GameController::SetTouchpadState(int touch_index, bool touch_down, float x,
 
 void GameController::ConnectController(SDL_Gamepad* pad) {
     std::lock_guard lock{m_state_mutex};
+    if (m_sdl_gamepad && m_sdl_gamepad != pad) {
+        ResetStateLocked();
+    }
     m_sdl_gamepad = pad;
     if (override_colour) {
         SetLightBarRGB({});
@@ -174,18 +178,23 @@ void GameController::DisconnectController() {
     std::lock_guard lock{m_state_mutex};
     m_states_queue.Clear();
     m_sdl_gamepad = nullptr;
+    ResetStateLocked();
+    m_state.connected = false;
+    PushStateLocked();
+}
 
+void GameController::ResetStateLocked() {
     const u8 connected_count = m_state.connected_count;
+    const bool connected = m_state.connected;
     m_state = {};
+    m_state.connected = connected;
     m_state.connected_count = connected_count;
     std::fill(gyro_buf, gyro_buf + 3, 0.0f);
     std::fill(accel_buf, accel_buf + 3, 0.0f);
     accel_buf[1] = 9.81f;
     m_next_touch_id = 1;
     m_touch_down_timestamp = 0;
-    m_state.connected = false;
     m_last_orientation_update = 0;
-    PushStateLocked();
 }
 
 void GameController::UpdateOrientationLocked(u64 timestamp) {
@@ -291,8 +300,12 @@ static void EnableMotionSensors(SDL_Gamepad* pad) {
 
 void GameControllers::TryOpenSDLControllers() {
     using namespace Libraries::UserService;
-    int controller_count;
+    int controller_count{};
     SDL_JoystickID* new_joysticks = SDL_GetGamepads(&controller_count);
+    if (!new_joysticks) {
+        LOG_ERROR(Input, "Failed to enumerate gamepads: {}", SDL_GetError());
+        return;
+    }
     LOG_INFO(Input, "{} controllers are currently connected", controller_count);
 
     std::unordered_set<SDL_JoystickID> assigned_ids;
@@ -312,8 +325,9 @@ void GameControllers::TryOpenSDLControllers() {
                 }
             }
             if (!still_connected) {
-                SDL_CloseGamepad(pad);
+                ResetGamepadInputs(i);
                 controllers[i]->DisconnectController();
+                SDL_CloseGamepad(pad);
                 controllers[i]->user_id = -1;
                 slot_taken[i] = false;
             }
@@ -339,6 +353,7 @@ void GameControllers::TryOpenSDLControllers() {
             controllers[0]->user_id = u->user_id;
             UserManagement.LoginUser(u, 1);
             controllers[0]->ConnectController(pad);
+            ResetGamepadInputs(0, pad);
         }
     }
 
@@ -359,6 +374,7 @@ void GameControllers::TryOpenSDLControllers() {
             continue;
         }
 
+        bool assigned = false;
         for (int i = 0; i < 4; i++) {
             if (!slot_taken[i]) {
                 auto u = UserManagement.GetUserByPlayerIndex(i + 1);
@@ -374,9 +390,14 @@ void GameControllers::TryOpenSDLControllers() {
                 c->user_id = u->user_id;
                 UserManagement.LoginUser(u, i + 1);
                 c->ConnectController(pad);
+                ResetGamepadInputs(i, pad);
                 EnableMotionSensors(pad);
+                assigned = true;
                 break;
             }
+        }
+        if (!assigned) {
+            SDL_CloseGamepad(pad);
         }
     }
     if (is_first_check) [[unlikely]] {
@@ -391,35 +412,33 @@ void GameControllers::TryOpenSDLControllers() {
     SDL_free(new_joysticks);
 }
 
-bool GameControllers::RouteGamepadEvent(const SDL_Event& event) {
-    const auto spare = std::ranges::find(spare_gamepads, SDL_GetGamepadFromID(event.gdevice.which));
-    if (spare == spare_gamepads.end()) {
-        return true;
+std::optional<u8> GameControllers::RouteGamepadEvent(const SDL_Event& event) {
+    SDL_Gamepad* pad = SDL_GetGamepadFromID(event.gdevice.which);
+    if (!pad) {
+        return std::nullopt;
+    }
+    for (u8 i = 0; i < controllers.size(); ++i) {
+        if (controllers[i]->m_sdl_gamepad == pad) {
+            return i;
+        }
     }
     if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-        return false;
+        return std::nullopt;
+    }
+    const auto spare = std::ranges::find(spare_gamepads, pad);
+    if (spare == spare_gamepads.end()) {
+        return std::nullopt;
     }
     SDL_Gamepad* const previous = controllers[0]->m_sdl_gamepad;
     LOG_INFO(Input, "Spare gamepad {} takes over slot 0", event.gdevice.which);
-    controllers[0]->ConnectController(*spare);
+    controllers[0]->ConnectController(pad);
     if (previous) {
         *spare = previous;
     } else {
         spare_gamepads.erase(spare);
     }
-    return true;
-}
-
-u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
-    auto g = SDL_GetGamepadFromID(id);
-    ASSERT(g != nullptr);
-    for (int i = 0; i < 5; i++) {
-        if (controllers[i]->m_sdl_gamepad == g) {
-            return i;
-        }
-    }
-    // LOG_TRACE(Input, "Gamepad index: {}", index);
-    return -1;
+    ResetGamepadInputs(0, pad);
+    return 0;
 }
 
 std::optional<u8> GameControllers::GetControllerIndexFromUserID(s32 user_id) {

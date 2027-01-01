@@ -443,13 +443,12 @@ public:
     }
 
     // returns an InputEvent based on the event type (keyboard, mouse buttons/wheel, or controller)
-    static InputEvent GetInputEventFromSDLEvent(const SDL_Event& e);
+    static InputEvent GetInputEventFromSDLEvent(const SDL_Event& e, u8 gamepad = 1);
 };
 
 class ControllerOutput {
 public:
-    static GameControllers controllers;
-    static void GetGetGamepadIndexFromSDLJoystickID(const SDL_JoystickID id) {}
+    static GameControllers& controllers;
     static void LinkJoystickAxes();
 
     u32 button;
@@ -614,5 +613,6 @@ public:
 bool UpdatePressedKeys(InputEvent event);
 
 void ActivateOutputsFromInputs();
+void ResetGamepadInputs(u8 slot, SDL_Gamepad* replacement = nullptr);
 
 } // namespace Input

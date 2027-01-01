@@ -232,7 +232,7 @@ std::list<std::pair<InputEvent, bool>> pressed_keys;
 std::list<InputID> toggled_keys;
 static std::vector<BindingConnection> connections;
 
-GameControllers ControllerOutput::controllers =
+GameControllers& ControllerOutput::controllers =
     *Common::Singleton<Input::GameControllers>::Instance();
 
 std::array<ControllerAllOutputs, 9> output_arrays = {
@@ -645,8 +645,7 @@ u32 GetMouseWheelEvent(const SDL_Event& event) {
     return SDL_UNMAPPED;
 }
 
-InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
-    u8 gamepad = 1;
+InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e, u8 gamepad) {
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
@@ -661,11 +660,9 @@ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
                           e.type == SDL_EVENT_MOUSE_WHEEL, 0);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gbutton.which) + 1;
         return InputEvent({InputType::Controller, (u32)e.gbutton.button, gamepad}, e.gbutton.down,
                           0);
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gaxis.which) + 1;
         return InputEvent({InputType::Axis, (u32)e.gaxis.axis, gamepad}, true, e.gaxis.value / 256);
     default:
         return InputEvent();
@@ -902,11 +899,9 @@ bool UpdatePressedKeys(InputEvent event) {
         return true;
     } else if (event.active) {
         // Find the correct position for insertion to maintain order
-        auto it = std::lower_bound(pressed_keys.begin(), pressed_keys.end(), input,
-                                   [](const std::pair<InputEvent, bool>& e, InputID i) {
-                                       return std::tie(e.first.input.type, e.first.input.sdl_id) <
-                                              std::tie(i.type, i.sdl_id);
-                                   });
+        auto it = std::lower_bound(
+            pressed_keys.begin(), pressed_keys.end(), input,
+            [](const std::pair<InputEvent, bool>& e, InputID i) { return e.first.input < i; });
 
         // Insert only if 'value' is not already in the list
         if (it == pressed_keys.end() || it->first.input != input) {
@@ -998,6 +993,43 @@ InputEvent BindingConnection::ProcessBinding() {
     }
     event.active = true;
     return event; // All keys are active
+}
+
+void ResetGamepadInputs(u8 slot, SDL_Gamepad* replacement) {
+    const u8 id = slot + 1;
+    const auto belongs_to_pad = [id](const InputID& input) {
+        return input.gamepad_id == id &&
+               (input.type == InputType::Controller || input.type == InputType::Axis);
+    };
+    pressed_keys.remove_if([&](const auto& key) { return belongs_to_pad(key.first.input); });
+    toggled_keys.remove_if(belongs_to_pad);
+    if (replacement) {
+        for (auto& output : output_arrays[slot].data) {
+            if (output.button < HOTKEY_FULLSCREEN || output.IsAxis()) {
+                output.old_button_state = false;
+                output.old_param = 0;
+            }
+        }
+        for (u32 button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button) {
+            if (!SDL_GetGamepadButton(replacement, static_cast<SDL_GamepadButton>(button))) {
+                continue;
+            }
+            if (button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
+                ControllerOutput::controllers[slot]->Button(OrbisPadButtonDataOffset::TouchPad,
+                                                            true);
+            } else {
+                UpdatePressedKeys({{InputType::Controller, button, id}, true});
+            }
+        }
+        for (u32 axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; ++axis) {
+            const auto value = SDL_GetGamepadAxis(replacement, static_cast<SDL_GamepadAxis>(axis));
+            if (value != 0) {
+                UpdatePressedKeys(
+                    {{InputType::Axis, axis, id}, true, static_cast<s8>(value / 256)});
+            }
+        }
+    }
+    ActivateOutputsFromInputs();
 }
 
 void ActivateOutputsFromInputs() {

@@ -115,6 +115,7 @@ public:
 private:
     // m_state_mutex must be held by the caller.
     void PushStateLocked(u64 timestamp = 0);
+    void ResetStateLocked();
     void UpdateOrientationLocked(u64 timestamp);
 
     u8 m_next_touch_id{1};
@@ -145,10 +146,7 @@ public:
         return controllers[i];
     }
     void TryOpenSDLControllers();
-    /// With merged controllers, every gamepad but the one of the first player is a spare: a button
-    /// press makes it that player's gamepad, its other events are to be dropped (returns false).
-    bool RouteGamepadEvent(const SDL_Event& event);
-    u8 GetGamepadIndexFromJoystickId(SDL_JoystickID id);
+    std::optional<u8> RouteGamepadEvent(const SDL_Event& event);
     static std::optional<u8> GetControllerIndexFromUserID(s32 user_id);
     static std::optional<u8> GetControllerIndexFromControllerID(s32 controller_id);
 
