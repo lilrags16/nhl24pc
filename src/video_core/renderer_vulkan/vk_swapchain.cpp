@@ -121,9 +121,7 @@ bool Swapchain::AcquireNextImage() {
         needs_recreation = true;
         break;
     default:
-        LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
-                     vk::to_string(result));
-        UNREACHABLE();
+        instance.CheckGpuResult(result, "swapchain acquire");
         break;
     }
 
@@ -143,8 +141,7 @@ bool Swapchain::Present() {
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
-        ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
-                   vk::to_string(result));
+        instance.CheckGpuResult(result, "swapchain present");
     }
 
     frame_index = (frame_index + 1) % image_count;

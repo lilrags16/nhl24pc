@@ -362,8 +362,8 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         {
             std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
             const auto submit_result = instance.GetTransferQueue().submit(submit_info);
-            ASSERT_MSG(submit_result == vk::Result::eSuccess, "Readback submit failed: {}",
-                       vk::to_string(submit_result));
+            instance.CheckGpuResult(submit_result, "readback submit", signal_value,
+                                    transfer_semaphore.KnownGpuTick());
         }
         VideoCore::Perf::gpu_waits.fetch_add(1, std::memory_order_relaxed);
         const auto wait_start = std::chrono::steady_clock::now();
@@ -544,8 +544,12 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
             allocation = device.allocateMemory(alloc_info);
         }
     }
-    const auto device_memory =
-        Vulkan::Check<"allocate sparse buffer memory">(std::move(allocation));
+    if (allocation.result != vk::Result::eSuccess) {
+        instance.CheckGpuResult(allocation.result,
+                                fmt::format("allocate {} bytes of sparse memory (type {})",
+                                            alloc_info.allocationSize, alloc_info.memoryTypeIndex));
+    }
+    const auto device_memory = allocation.value;
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
@@ -730,7 +734,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
 
     info.AddWait(signal_sema, signal_tick);
     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    instance.CheckGpuResult(submit_result, "sparse memory bind", signal_tick,
+                            memory_semaphore.KnownGpuTick());
 
     pending_binds.clear();
 }

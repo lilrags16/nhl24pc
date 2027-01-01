@@ -4,8 +4,11 @@
 #pragma once
 
 #include <array>
+#include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -504,6 +507,13 @@ public:
 
     void UpdateMemoryBudget(u32 frame) const;
 
+    void CheckGpuResult(vk::Result result, std::string_view operation, u64 tick = 0,
+                        u64 completed = 0) const {
+        if (result != vk::Result::eSuccess) [[unlikely]] {
+            GpuFailure(result, operation, tick, completed);
+        }
+    }
+
     /// Current usage and budget across device-local heaps, or shared heaps on integrated GPUs.
     [[nodiscard]] std::pair<u64, u64> QueryMemoryUsage() const;
 
@@ -511,6 +521,9 @@ public:
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
 private:
+    [[noreturn]] void GpuFailure(vk::Result result, std::string_view operation, u64 tick,
+                                 u64 completed) const;
+
     /// Creates the logical device opportunistically enabling extensions
     bool CreateDevice();
 
@@ -587,6 +600,8 @@ private:
     bool image_view_min_lod{};
     bool shader_clock{};
     bool supports_memory_budget{};
+    bool device_fault{};
+    mutable std::once_flag fault_reported;
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;

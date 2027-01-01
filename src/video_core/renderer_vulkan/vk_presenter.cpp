@@ -508,7 +508,14 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                                    static_cast<u32>(window.GetHeight())};
     });
     Diag::SetHostCacheProbe([this] { return texture_cache.GetDiagUsage(); });
-    Diag::SetGpuRefreshProbe([this] { draw_scheduler.GetWorkSemaphore()->Refresh(); });
+    Diag::SetGpuRefreshProbe([this] {
+        const auto result = draw_scheduler.GetWorkSemaphore()->TryRefresh();
+        if (result != vk::Result::eSuccess) {
+            // Only the renderer may initiate shutdown, which joins the diagnostic poller.
+            Diag::SetGpuRefreshProbe({});
+            Diag::Eventf("vulkan", "timeline polling stopped: {}", vk::to_string(result));
+        }
+    });
 }
 
 Presenter::~Presenter() {
@@ -604,6 +611,20 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->is_hdr = swapchain.GetHDR();
 }
 
+static void WaitForPresentFence(const Instance& instance, vk::Fence fence) {
+    u32 waited = 0;
+    while (true) {
+        const auto result = instance.GetDevice().waitForFences(fence, false, 2000000000ULL);
+        if (result != vk::Result::eTimeout) {
+            instance.CheckGpuResult(result, "present fence wait");
+            return;
+        }
+        waited += 2;
+        LOG_WARNING(Render_Vulkan, "Waited {}s for the present fence (thread {})", waited,
+                    Common::GetCurrentThreadName());
+    }
+}
+
 Frame* Presenter::PrepareLastFrame() {
     if (last_submit_frame == nullptr) {
         return nullptr;
@@ -611,18 +632,7 @@ Frame* Presenter::PrepareLastFrame() {
 
     Frame* frame = last_submit_frame;
 
-    while (true) {
-        vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
-                                                               std::numeric_limits<u64>::max());
-        if (result == vk::Result::eSuccess) {
-            break;
-        }
-        if (result == vk::Result::eTimeout) {
-            continue;
-        }
-        ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
-                   "Device lost during waiting for a frame");
-    }
+    WaitForPresentFence(instance, frame->present_done);
 
     auto& scheduler = flip_scheduler;
     scheduler.EndRendering();
@@ -888,8 +898,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
     // the frame's present fence and future GetRenderFrame() call will hang waiting for this frame.
     const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
-    ASSERT_MSG(reset_result == vk::Result::eSuccess,
-               "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
+    instance.CheckGpuResult(reset_result, "present fence reset");
 
     ImGuiID dockId = ImGui::Core::NewFrame(is_reusing_frame);
 
@@ -1123,29 +1132,7 @@ Frame* Presenter::GetRenderFrame() {
         free_queue.pop();
     }
 
-    const vk::Device device = instance.GetDevice();
-    vk::Result result{};
-
-    u32 fence_waited_s = 0;
-    const auto wait = [&]() {
-        result = device.waitForFences(frame->present_done, false, 2000000000ULL);
-        if (result == vk::Result::eTimeout) {
-            fence_waited_s += 2;
-            LOG_WARNING(Render_Vulkan, "GetRenderFrame: waited {}s for the present fence (thread {})",
-                        fence_waited_s, Common::GetCurrentThreadName());
-        }
-        return result;
-    };
-
-    // Wait for the presentation to be finished so all frame resources are free
-    while (wait() != vk::Result::eSuccess) {
-        ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
-                   "Device lost during waiting for a frame");
-        // Retry if the waiting times out
-        if (result == vk::Result::eTimeout) {
-            continue;
-        }
-    }
+    WaitForPresentFence(instance, frame->present_done);
 
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != swapchain.GetHDR()) {

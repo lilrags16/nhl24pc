@@ -4,16 +4,17 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
-#include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
-#include "common/diag_log.h"
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/diag_log.h"
+#include "common/thread.h"
 #include "common/types.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -214,7 +215,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR>();
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+        vk::PhysicalDeviceFaultFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -233,7 +235,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 32> enabled_extensions;
+    std::vector<const char*> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -352,6 +354,9 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    device_fault = Diag::Enabled() &&
+                   feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
+                   add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (shader_clock) {
         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
@@ -569,6 +574,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
+        vk::PhysicalDeviceFaultFeaturesEXT{
+            .deviceFault = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -621,6 +629,10 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
     }
 
+    if (!device_fault) {
+        device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+    }
+
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
@@ -629,6 +641,8 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    device_fault = device_fault && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT;
+    Diag::Eventf("vulkan", "device fault reporting {}", device_fault ? "enabled" : "unavailable");
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
@@ -731,6 +745,63 @@ void Instance::CollectDeviceParameters() {
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Extensions: {}", extensions);
     Diag::SetSessionInfo("gpu", fmt::format("{} ({}), driver {}, Vulkan {}", model_name,
                                             vendor_name, driver_name, api_version));
+}
+
+static std::string DescribeDeviceFault(vk::Device device) {
+    vk::DeviceFaultCountsEXT counts{};
+    auto result = device.getFaultInfoEXT(&counts, nullptr);
+    if (result != vk::Result::eSuccess) {
+        return fmt::format("fault count query failed: {}", vk::to_string(result));
+    }
+
+    // Keep post-loss diagnostics bounded and exclude vendor binary dumps and raw GPU addresses.
+    std::array<vk::DeviceFaultAddressInfoEXT, 8> addresses{};
+    std::array<vk::DeviceFaultVendorInfoEXT, 4> vendors{};
+    auto summary = fmt::format("{} addresses, {} vendor records", counts.addressInfoCount,
+                               counts.vendorInfoCount);
+    counts.addressInfoCount = std::min<u32>(counts.addressInfoCount, addresses.size());
+    counts.vendorInfoCount = std::min<u32>(counts.vendorInfoCount, vendors.size());
+    counts.vendorBinarySize = 0;
+    vk::DeviceFaultInfoEXT fault{
+        .pAddressInfos = addresses.data(),
+        .pVendorInfos = vendors.data(),
+    };
+    result = device.getFaultInfoEXT(&counts, &fault);
+    if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
+        return fmt::format("{}, fault query failed: {}", summary, vk::to_string(result));
+    }
+    fault.description.back() = 0;
+    summary += fmt::format(", {} ({})", fault.description.data(), vk::to_string(result));
+    for (u32 i = 0; i < std::min<u32>(counts.addressInfoCount, addresses.size()); ++i) {
+        summary += fmt::format(", {}", vk::to_string(addresses[i].addressType));
+    }
+    for (u32 i = 0; i < std::min<u32>(counts.vendorInfoCount, vendors.size()); ++i) {
+        summary += fmt::format(", vendor code {:#x}", vendors[i].vendorFaultCode);
+    }
+    return summary;
+}
+
+void Instance::GpuFailure(vk::Result result, std::string_view operation, u64 tick,
+                          u64 completed) const {
+    using namespace VideoCore::Perf;
+    const auto reason = fmt::format("{} failed: {}", operation, vk::to_string(result));
+    std::call_once(fault_reported, [&] {
+        const auto [used, budget] = QueryMemoryUsage();
+        const auto context = fmt::format(
+            "{} on {}, tick {} completed {}, GPU frame {}, submits {}, draws {}, dispatches {}, "
+            "images {}, {} usage {} MiB / {} MiB",
+            reason, Common::GetCurrentThreadName(), tick, completed, gpu_frame.load(),
+            sched_submits.load(), draws.load(), dispatches.load(), tc_images.load(),
+            supports_memory_budget ? "driver" : "allocator estimate", used >> 20, budget >> 20);
+        LOG_CRITICAL(Render_Vulkan, "{}", context);
+        Diag::Event("gpu failure", context);
+        if (result == vk::Result::eErrorDeviceLost && device_fault) {
+            const auto details = DescribeDeviceFault(*device);
+            LOG_CRITICAL(Render_Vulkan, "Device fault: {}", details);
+            Diag::Event("device fault", details);
+        }
+    });
+    UNREACHABLE_MSG("{}", reason);
 }
 
 void Instance::UpdateMemoryBudget(u32 frame) const {
