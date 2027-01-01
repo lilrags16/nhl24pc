@@ -79,12 +79,7 @@ public:
                            AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
     ~PipelineCache();
 
-    void WarmUp();
     void Sync();
-
-    bool LoadComputePipeline(Serialization::Archive& ar);
-    bool LoadGraphicsPipeline(Serialization::Archive& ar);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
 
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
 
@@ -105,6 +100,14 @@ public:
     }
 
 private:
+    struct WarmupBatch;
+    void WarmUp();
+    void CompileBatch(WarmupBatch& batch, unsigned threads);
+    bool LoadComputePipeline(Serialization::Archive& ar, WarmupBatch& batch);
+    bool LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch);
+    bool LoadPipelineStage(u64 hash, Shader::SwStage stage, const Shader::Info*& info,
+                           vk::ShaderModule& module, Shader::Gcn::FetchShaderData* fetch);
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();

@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+#include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -15,6 +20,25 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 11u;
 static constexpr u32 ShaderMetaVersion = 6u;
 static constexpr u32 PipelineKeyVersion = 3u;
+
+template <typename T>
+static bool ReadVector(Reader& reader, T& values) {
+    using Value = typename T::value_type;
+    static_assert(std::is_trivially_copyable_v<Value>);
+    size_t count{};
+    if (reader.ar.Remaining() < sizeof(count)) {
+        return false;
+    }
+    reader.Read(count);
+    if (count > reader.ar.Remaining() / sizeof(Value)) {
+        return false;
+    }
+    values.resize(count);
+    if (count) {
+        reader.Read(values.data(), count * sizeof(Value));
+    }
+    return true;
+}
 } // namespace Serialization
 
 namespace Vulkan {
@@ -91,8 +115,11 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
                                        std::move(spv));
 }
 
-bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info, u64 hash,
                     Shader::StageSpecialization& spec, size_t& perm_idx) {
+    if (ar.Remaining() < 2 * sizeof(u32) + sizeof(hash) + sizeof(perm_idx)) {
+        return false;
+    }
     Serialization::Reader meta{ar};
 
     u32 meta_version{};
@@ -110,10 +137,18 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     u64 perm_hash_ar{};
     meta.Read(perm_hash_ar);
     meta.Read(perm_idx);
+    if (perm_hash_ar != hash || perm_idx >= 4096) {
+        return false;
+    }
 
-    spec.Deserialize(ar);
-    info.Deserialize(ar);
-    return true;
+    if (!spec.Deserialize(ar) || !info.Deserialize(ar) ||
+        HashCombine(info.pgm_hash, perm_idx) != hash) {
+        return false;
+    }
+    // Older fetch shader records can have up to one size_t of zero padding.
+    return ar.IsEoS() || (!spec.fetch_shader_data.Empty() && ar.Remaining() <= sizeof(size_t) &&
+                          std::all_of(ar.CurrPtr(), ar.CurrPtr() + ar.Remaining(),
+                                      [](u8 byte) { return byte == 0; }));
 }
 
 void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
@@ -137,35 +172,41 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
     return true;
 }
 
-bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
-    compute_key.Deserialize(ar);
+struct PipelineCache::WarmupBatch {
+    struct Compute {
+        ComputePipelineKey key;
+        ComputePipeline::SerializationSupport data;
+        const Shader::Info* info;
+        vk::ShaderModule module;
+        std::unique_ptr<ComputePipeline> result;
+    };
+    struct Graphics {
+        GraphicsPipelineKey key;
+        GraphicsPipeline::SerializationSupport data;
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        Shader::Gcn::FetchShaderData fetch;
+        std::unique_ptr<GraphicsPipeline> result;
+    };
 
-    ComputePipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
-
-    std::vector<u8> meta_blob;
-    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
-                                       fmt::format("{:#018x}", compute_key.value), meta_blob);
-    if (meta_blob.empty()) {
-        return false;
+    size_t Size() const {
+        return compute.size() + graphics.size();
     }
 
-    Serialization::Archive meta_ar{std::move(meta_blob)};
+    std::vector<Compute> compute;
+    std::vector<Graphics> graphics;
+};
 
-    if (!LoadPipelineStage(meta_ar, 0)) {
+bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar, WarmupBatch& batch) {
+    WarmupBatch::Compute job{};
+    if (ar.Remaining() != sizeof(job.key.value) || !job.key.Deserialize(ar) ||
+        !job.data.Deserialize(ar) || compute_pipelines.contains(job.key) ||
+        !LoadPipelineStage(job.key.value, Shader::SwStage::Compute, job.info, job.module,
+                           nullptr)) {
         return false;
     }
-
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-
-    it.value() =
-        std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *infos[0], modules[0], sdata, true);
-
-    infos.fill(nullptr);
-    modules.fill(nullptr);
-
+    compute_pipelines.try_emplace(job.key);
+    batch.compute.emplace_back(std::move(job));
     return true;
 }
 
@@ -195,62 +236,56 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader sdata{ar};
+    if (ar.Remaining() < sizeof(vertex_attributes) + sizeof(vertex_bindings) + sizeof(divisors) +
+                             sizeof(multisampling)) {
+        return false;
+    }
 
     sdata.Read(&vertex_attributes, sizeof(vertex_attributes));
     sdata.Read(&vertex_bindings, sizeof(vertex_bindings));
     sdata.Read(&divisors, sizeof(divisors));
     sdata.Read(multisampling);
-    sdata.Read(tcs);
-    sdata.Read(tes);
-    return true;
+    if (vertex_attributes.size() > vertex_attributes.capacity() ||
+        vertex_bindings.size() > vertex_bindings.capacity() ||
+        divisors.size() > divisors.capacity() || multisampling.pNext || multisampling.pSampleMask) {
+        return false;
+    }
+    return ReadVector(sdata, tcs) && ReadVector(sdata, tes) && ar.IsEoS();
 }
 
-bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
-    graphics_key.Deserialize(ar);
-
-    GraphicsPipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
-
-    for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
-        const auto& hash = graphics_key.stage_hashes[stage_idx];
-        if (!hash) {
-            continue;
-        }
-
-        std::vector<u8> meta_blob;
-        Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
-                                           fmt::format("{:#018x}", hash), meta_blob);
-        if (meta_blob.empty()) {
-            return false;
-        }
-
-        Serialization::Archive meta_ar{std::move(meta_blob)};
-
-        if (!LoadPipelineStage(meta_ar, stage_idx)) {
+bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch) {
+    WarmupBatch::Graphics job{};
+    if (ar.Remaining() < sizeof(job.key) || !job.key.Deserialize(ar) ||
+        !job.key.stage_hashes[u32(Shader::SwStage::Vertex)] ||
+        job.key.num_color_attachments > AmdGpu::NUM_COLOR_BUFFERS ||
+        graphics_pipelines.contains(job.key) || !job.data.Deserialize(ar)) {
+        return false;
+    }
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        const auto hash = job.key.stage_hashes[i];
+        if (hash && !LoadPipelineStage(hash, Shader::SwStage(i), job.infos[i], job.modules[i],
+                                       &job.fetch)) {
             return false;
         }
     }
-
-    const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
-    ASSERT(is_new);
-
-    it.value() = std::make_unique<GraphicsPipeline>(
-        instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
-        runtime_infos, fetch_shader, modules, sdata, true);
-
-    infos.fill(nullptr);
-    modules.fill(nullptr);
-    fetch_shader = nullptr;
-
+    graphics_pipelines.try_emplace(job.key);
+    batch.graphics.emplace_back(std::move(job));
     return true;
 }
 
-bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
+bool PipelineCache::LoadPipelineStage(u64 hash, Shader::SwStage stage, const Shader::Info*& info,
+                                      vk::ShaderModule& module,
+                                      Shader::Gcn::FetchShaderData* fetch) {
+    std::vector<u8> meta;
+    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", hash),
+                                       meta);
+    Serialization::Archive ar{std::move(meta)};
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, program->info, hash, spec, perm_idx) ||
+        program->info.sw_stage != stage) {
         return false;
     }
 
@@ -258,14 +293,12 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
                                        spv);
-    if (spv.empty()) {
+    if (spv.size() < 5 || spv.front() != 0x07230203) {
         return false;
     }
 
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
     // at the exact position rather than append
-
-    vk::ShaderModule module{};
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
@@ -290,15 +323,72 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             module = CompileSPV(spv, instance.GetDevice());
         }
     }
+    info = &it_pgm.value()->info;
+    spec.info = info;
+    if (fetch && !spec.fetch_shader_data.Empty()) {
+        *fetch = spec.fetch_shader_data;
+    }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
-    infos[stage] = &it_pgm.value()->info;
-    modules[stage] = module;
-    if (auto& fetch = it_pgm.value()->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
-        fetch_shader = &fetch;
-    }
-
     return true;
+}
+
+static unsigned WarmupThreads() {
+    const unsigned available = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+    if (const char* env = std::getenv("NHLPORT_PIPELINE_THREADS");
+        env && *env >= '1' && *env <= '4' && !env[1]) {
+        return std::min(available, unsigned(*env - '0'));
+    }
+    return available;
+}
+
+static void RunWarmupWorkers(size_t count, unsigned threads, const auto& compile) {
+    std::atomic<size_t> next{};
+    const auto worker = [&] {
+        while (true) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) {
+                return;
+            }
+            compile(i);
+        }
+    };
+    std::vector<std::jthread> workers;
+    for (unsigned i = 1; i < threads && i < count; ++i) {
+        try {
+            workers.emplace_back(worker);
+        } catch (const std::system_error& error) {
+            LOG_WARNING(Render_Vulkan, "Could not start pipeline worker: {}", error.what());
+            break;
+        }
+    }
+    worker();
+}
+
+void PipelineCache::CompileBatch(WarmupBatch& batch, unsigned threads) {
+    // Vulkan synchronizes access to a default pipeline cache. Keep archive and map access serial.
+    const auto cache = *pipeline_cache;
+    RunWarmupWorkers(batch.Size(), threads, [&](size_t i) {
+        if (i < batch.graphics.size()) {
+            auto& job = batch.graphics[i];
+            job.result = std::make_unique<GraphicsPipeline>(
+                instance, scheduler, desc_heap, profile, job.key, cache, job.infos, runtime_infos,
+                &job.fetch, job.modules, job.data, true);
+        } else {
+            auto& job = batch.compute[i - batch.graphics.size()];
+            job.result =
+                std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, cache,
+                                                  job.key, *job.info, job.module, job.data, true);
+        }
+    });
+    for (auto& job : batch.graphics) {
+        graphics_pipelines.at(job.key) = std::move(job.result);
+    }
+    for (auto& job : batch.compute) {
+        compute_pipelines.at(job.key) = std::move(job.result);
+    }
+    batch.graphics.clear();
+    batch.compute.clear();
 }
 
 void PipelineCache::WarmUp() {
@@ -335,10 +425,16 @@ void PipelineCache::WarmUp() {
     }
     u32 num_pipelines{};
     u32 num_total_pipelines{};
+    const auto start = std::chrono::steady_clock::now();
+    const unsigned threads = WarmupThreads();
+    WarmupBatch batch;
 
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
             ++num_total_pipelines;
+            if (data.size() < 2 * sizeof(u32)) {
+                return;
+            }
 
             Serialization::Archive ar{std::move(data)};
             Serialization::Reader pldata{ar};
@@ -352,19 +448,19 @@ void PipelineCache::WarmUp() {
             u32 is_compute{};
             pldata.Read(is_compute);
 
-            bool result{};
-            if (is_compute) {
-                result = LoadComputePipeline(ar);
-            } else {
-                result = LoadGraphicsPipeline(ar);
-            }
-
-            if (result) {
+            if ((is_compute == 1 && LoadComputePipeline(ar, batch)) ||
+                (is_compute == 0 && LoadGraphicsPipeline(ar, batch))) {
                 ++num_pipelines;
+                if (batch.Size() == 128) {
+                    CompileBatch(batch, threads);
+                }
             }
         });
+    CompileBatch(batch, threads);
 
-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    LOG_INFO(Render, "Preloaded {} pipelines in {} ms (up to {} threads)", num_pipelines,
+             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), threads);
     if (num_total_pipelines > num_pipelines) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
@@ -391,16 +487,17 @@ void Info::Serialize(Serialization::Archive& ar) const {
 
 bool Info::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader info{ar};
-
+    if (ar.Remaining() < sizeof(InfoPersistent)) {
+        return false;
+    }
     info.Read(this, sizeof(Shader::InfoPersistent));
-    info.Read(flattened_ud_buf);
-
-    return srt_info.Deserialize(ar);
+    return buffers.size() <= buffers.capacity() && images.size() <= images.capacity() &&
+           samplers.size() <= samplers.capacity() && fmasks.size() <= fmasks.capacity() &&
+           ReadVector(info, flattened_ud_buf) && srt_info.Deserialize(ar);
 }
 
 void Gcn::FetchShaderData::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer fetch{ar};
-    ar.Grow(6 + attributes.size() * sizeof(VertexAttribute));
 
     fetch.Write(size);
     fetch.Write(vertex_offset_sgpr);
@@ -410,13 +507,13 @@ void Gcn::FetchShaderData::Serialize(Serialization::Archive& ar) const {
 
 bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader fetch{ar};
-
+    if (ar.Remaining() < sizeof(size) + sizeof(vertex_offset_sgpr) + sizeof(instance_offset_sgpr)) {
+        return false;
+    }
     fetch.Read(size);
     fetch.Read(vertex_offset_sgpr);
     fetch.Read(instance_offset_sgpr);
-    fetch.Read(attributes);
-
-    return true;
+    return ReadVector(fetch, attributes);
 }
 
 void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
@@ -430,9 +527,14 @@ void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
 
 bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader srt{ar};
-
+    if (ar.Remaining() < sizeof(*this)) {
+        return false;
+    }
     srt.Read(this, sizeof(*this));
-
+    walker_func = nullptr;
+    if (walker_func_size > ar.Remaining()) {
+        return false;
+    }
     if (walker_func_size) {
         walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
         ar.Advance(walker_func_size);
@@ -465,30 +567,29 @@ void StageSpecialization::Serialize(Serialization::Archive& ar) const {
 
 bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader spec{ar};
-
+    if (ar.Remaining() < sizeof(start) + sizeof(runtime_info)) {
+        return false;
+    }
     spec.Read(start);
     spec.Read(runtime_info);
 
     std::string bits{};
-    spec.Read(bits);
+    if (!ReadVector(spec, bits) || bits.size() != MaxStageResources ||
+        bits.find_first_not_of("01") != std::string::npos || ar.Remaining() < sizeof(size_t)) {
+        return false;
+    }
     bitset = std::bitset<MaxStageResources>(bits);
 
-    u64 fetch_data_size{};
+    size_t fetch_data_size{};
     spec.Read(fetch_data_size);
 
-    if (fetch_data_size) {
-        Gcn::FetchShaderData fetch_data;
-        fetch_data.Deserialize(ar);
-        fetch_shader_data = fetch_data;
+    if (fetch_data_size &&
+        (fetch_data_size != sizeof(fetch_shader_data) || !fetch_shader_data.Deserialize(ar))) {
+        return false;
     }
 
-    spec.Read(vs_attribs);
-    spec.Read(buffers);
-    spec.Read(images);
-    spec.Read(fmasks);
-    spec.Read(samplers);
-
-    return true;
+    return ReadVector(spec, vs_attribs) && ReadVector(spec, buffers) && ReadVector(spec, images) &&
+           ReadVector(spec, fmasks) && ReadVector(spec, samplers);
 }
 
 } // namespace Shader

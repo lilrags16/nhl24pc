@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
-#include "common/diag_log.h"
+#include <fstream>
 #include <ranges>
 
+#include "common/diag_log.h"
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -283,6 +285,87 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
     return info;
 }
 
+static constexpr size_t MaxDriverCacheSize = 128_MB;
+
+static std::filesystem::path DriverCachePath() {
+    if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+        return {};
+    }
+    constexpr std::string_view Allowed =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    const auto serial = Common::ElfInfo::Instance().GameSerial();
+    if (serial.empty() || serial.find_first_not_of(Allowed) != std::string_view::npos) {
+        return {};
+    }
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+           fmt::format("{}.vkcache", serial);
+}
+
+static std::vector<u8> ReadDriverCache(const std::filesystem::path& path,
+                                       const vk::PhysicalDeviceProperties& props,
+                                       std::optional<u64>& checksum) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff length = file.tellg();
+    u64 stored{};
+    vk::PipelineCacheHeaderVersionOne header{};
+    if (!file || std::cmp_less(length, sizeof(stored) + sizeof(header)) ||
+        std::cmp_greater(length, sizeof(stored) + MaxDriverCacheSize)) {
+        return {};
+    }
+    file.seekg(0);
+    std::vector<u8> data(length - sizeof(stored));
+    if (!file.read(reinterpret_cast<char*>(&stored), sizeof(stored)) ||
+        !file.read(reinterpret_cast<char*>(data.data()), data.size())) {
+        return {};
+    }
+    std::memcpy(&header, data.data(), sizeof(header));
+    if (header.headerSize != sizeof(header) ||
+        header.headerVersion != vk::PipelineCacheHeaderVersion::eOne ||
+        header.vendorID != props.vendorID || header.deviceID != props.deviceID ||
+        header.pipelineCacheUUID != props.pipelineCacheUUID ||
+        stored != XXH3_64bits_withSeed(data.data(), data.size(), props.driverVersion)) {
+        LOG_WARNING(Render_Vulkan, "Ignoring incompatible or damaged Vulkan pipeline cache");
+        return {};
+    }
+    checksum = stored;
+    return data;
+}
+
+static void SaveDriverCache(const std::filesystem::path& path, vk::Device device,
+                            vk::PipelineCache cache, u32 driver_version,
+                            std::optional<u64> previous_checksum) {
+    size_t size{};
+    if (device.getPipelineCacheData(cache, &size, nullptr) != vk::Result::eSuccess ||
+        size <= sizeof(vk::PipelineCacheHeaderVersionOne) || size > MaxDriverCacheSize) {
+        return;
+    }
+    std::vector<u8> data(size);
+    if (device.getPipelineCacheData(cache, &size, data.data()) != vk::Result::eSuccess ||
+        size != data.size()) {
+        return;
+    }
+    const u64 checksum = XXH3_64bits_withSeed(data.data(), size, driver_version);
+    if (previous_checksum == checksum) {
+        return;
+    }
+    auto temp = path;
+    temp += fmt::format(".{}.tmp", std::chrono::steady_clock::now().time_since_epoch().count());
+    std::ofstream file(temp, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    file.write(reinterpret_cast<const char*>(data.data()), size);
+    file.close();
+    std::error_code ec;
+    if (file) {
+        std::filesystem::rename(temp, path, ec);
+        if (!ec) {
+            LOG_INFO(Render_Vulkan, "Saved {} bytes of Vulkan pipeline cache", size);
+            return;
+        }
+    }
+    LOG_WARNING(Render_Vulkan, "Could not save Vulkan pipeline cache");
+    std::filesystem::remove(temp, ec);
+}
+
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -343,12 +426,35 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
+    const auto device = instance.GetDevice();
+    const auto props = instance.GetPhysicalDevice().getProperties();
+    const auto path = DriverCachePath();
+    std::optional<u64> checksum;
+    if (!path.empty()) {
+        const auto data = ReadDriverCache(path, props, checksum);
+        if (!data.empty()) {
+            auto [result, cache] = device.createPipelineCacheUnique(
+                {.initialDataSize = data.size(), .pInitialData = data.data()});
+            if (result == vk::Result::eSuccess) {
+                pipeline_cache = std::move(cache);
+                LOG_INFO(Render_Vulkan, "Loaded {} bytes of Vulkan pipeline cache", data.size());
+            } else {
+                LOG_WARNING(Render_Vulkan, "Driver rejected cached pipelines: {}",
+                            vk::to_string(result));
+                checksum.reset();
+            }
+        }
+    }
+    if (!pipeline_cache) {
+        auto [result, cache] = device.createPipelineCacheUnique({});
+        ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+                   vk::to_string(result));
+        pipeline_cache = std::move(cache);
+    }
     WarmUp();
-
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+    if (!path.empty() && (!graphics_pipelines.empty() || !compute_pipelines.empty())) {
+        SaveDriverCache(path, device, *pipeline_cache, props.driverVersion, checksum);
+    }
 }
 
 PipelineCache::~PipelineCache() = default;
