@@ -135,6 +135,16 @@ Click **Install PKG** and select the base-game PKG. After it finishes, use the s
 the 01.60 update. The installer checks the package type and region and extracts updates into the
 `game-UPDATE/` overlay. Click **PLAY** to start.
 
+The base and update must have the same title ID, either `CUSA37933` or `CUSA37934`.
+Keep the PKGs outside the installation folders. The launcher needs free space for the combined
+PKG sizes plus 5 GiB and may need more for compressed files. It stages the new files while
+keeping the previous installation. Reinstalling replaces the selected folders, including any
+local mods inside them. Keep a separate copy of any changes you want to keep.
+
+During extraction, the Play button shows progress and the Install button becomes **Cancel**.
+After an interruption, the next install or launch rolls back an unfinished replacement.
+Leave `.nhl24.lock` and any `.nhl24-install-*` folder in place for recovery.
+
 Command-line equivalent:
 
 ```bash
@@ -166,9 +176,22 @@ controller driver, Russian game text and keyboard bindings.
 memory. If you see rendering problems or crashes, turn it off in the launcher or in `settings`.
 The Weak PC preset also switches it off. The first launch after a shader cache change can take longer.
 
+On a display up to 1280×800, first install and the Weak PC preset select 720p and 60 FPS.
+This is a frame limit. Actual performance depends on the hardware and the game.
+Reinstalling preserves saved launcher preferences.
+
 The portable archive places the game under `game/`, the update under `game-UPDATE/`, and
 saves/configuration under `user/`. Those same folders live under the AppImage data directory described
 above. The first launch can stutter or remain black for several minutes while shaders compile.
+
+By default, saves are in `user/home/<user ID>/savedata/<title ID>/<slot>/`. When a game
+requests a backup, the emulator verifies a staged copy before replacing `sce_backup/` inside
+the slot. Restoration can temporarily require space for two copies of the backup. Close the
+game before copying the entire title folder to a separate drive.
+
+With pipeline caching enabled, compatible drivers can store a warmup snapshot in
+`user/cache/<title ID>.vkcache`. The emulator skips incompatible snapshots. Warmup uses up
+to four workers. Set `NHLPORT_PIPELINE_THREADS=1` before launch to troubleshoot with one worker.
 
 Logs are stored in `user/log/`:
 
