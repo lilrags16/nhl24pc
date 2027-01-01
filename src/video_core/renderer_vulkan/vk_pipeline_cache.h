@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <filesystem>
+#include <optional>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -104,9 +107,10 @@ private:
     void WarmUp();
     void CompileBatch(WarmupBatch& batch, unsigned threads);
     bool LoadComputePipeline(Serialization::Archive& ar, WarmupBatch& batch);
-    bool LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch);
-    bool LoadPipelineStage(u64 hash, Shader::SwStage stage, const Shader::Info*& info,
-                           vk::ShaderModule& module, Shader::Gcn::FetchShaderData* fetch);
+    bool LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch, bool legacy);
+    bool LoadPipelineStage(WarmupBatch& batch, u64 hash, Shader::SwStage stage,
+                           const Shader::Info*& info, vk::ShaderModule& module,
+                           Shader::Gcn::FetchShaderData* fetch);
 
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
@@ -120,10 +124,6 @@ private:
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::HwStage stage, Shader::SwStage l_stage);
-
-    [[nodiscard]] bool IsPipelineCacheDirty() const {
-        return num_new_pipelines > 0;
-    }
 
 private:
     const Instance& instance;
@@ -144,7 +144,10 @@ private:
     Shader::Gcn::FetchShaderData* fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
-    u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+    std::atomic_bool driver_cache_dirty{};
+    std::optional<u64> driver_cache_checksum;
+    std::filesystem::path driver_cache_path;
+    u32 driver_version{};
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

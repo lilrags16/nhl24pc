@@ -49,6 +49,8 @@
 #include "emulator.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #ifdef _WIN32
 #include <WinSock2.h>
@@ -61,6 +63,7 @@
 #include <core/file_format/npbind.h>
 
 Frontend::WindowSDL* g_window = nullptr;
+extern std::unique_ptr<Vulkan::Presenter> presenter;
 
 namespace Libraries::Kernel {
 extern char const* g_environment[64];
@@ -81,7 +84,12 @@ Emulator::Emulator() {
     WSADATA wsaData;
     WSAStartup(versionWanted, &wsaData);
 #endif
-    std::at_quick_exit([]() { Common::Singleton<Core::Emulator>::Instance()->Shutdown(); });
+    std::at_quick_exit([] {
+        Common::Singleton<Core::Emulator>::Instance()->Shutdown();
+        if (presenter) {
+            presenter->GetRasterizer().GetPipelineCache().Sync();
+        }
+    });
 }
 
 Emulator::~Emulator() {}

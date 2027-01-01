@@ -6,7 +6,6 @@
 #include <ranges>
 
 #include "common/diag_log.h"
-#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -287,20 +286,6 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
 
 static constexpr size_t MaxDriverCacheSize = 128_MB;
 
-static std::filesystem::path DriverCachePath() {
-    if (!EmulatorSettings.IsPipelineCacheEnabled()) {
-        return {};
-    }
-    constexpr std::string_view Allowed =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-    const auto serial = Common::ElfInfo::Instance().GameSerial();
-    if (serial.empty() || serial.find_first_not_of(Allowed) != std::string_view::npos) {
-        return {};
-    }
-    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
-           fmt::format("{}.vkcache", serial);
-}
-
 static std::vector<u8> ReadDriverCache(const std::filesystem::path& path,
                                        const vk::PhysicalDeviceProperties& props,
                                        std::optional<u64>& checksum) {
@@ -333,7 +318,7 @@ static std::vector<u8> ReadDriverCache(const std::filesystem::path& path,
 
 static void SaveDriverCache(const std::filesystem::path& path, vk::Device device,
                             vk::PipelineCache cache, u32 driver_version,
-                            std::optional<u64> previous_checksum) {
+                            std::optional<u64>& previous_checksum) {
     size_t size{};
     if (device.getPipelineCacheData(cache, &size, nullptr) != vk::Result::eSuccess ||
         size <= sizeof(vk::PipelineCacheHeaderVersionOne) || size > MaxDriverCacheSize) {
@@ -358,6 +343,7 @@ static void SaveDriverCache(const std::filesystem::path& path, vk::Device device
     if (file) {
         std::filesystem::rename(temp, path, ec);
         if (!ec) {
+            previous_checksum = checksum;
             LOG_INFO(Render_Vulkan, "Saved {} bytes of Vulkan pipeline cache", size);
             return;
         }
@@ -428,10 +414,13 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     };
     const auto device = instance.GetDevice();
     const auto props = instance.GetPhysicalDevice().getProperties();
-    const auto path = DriverCachePath();
-    std::optional<u64> checksum;
-    if (!path.empty()) {
-        const auto data = ReadDriverCache(path, props, checksum);
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        driver_cache_path = Storage::TitleCachePath();
+    }
+    if (!driver_cache_path.empty()) {
+        driver_cache_path += ".vkcache";
+        driver_version = props.driverVersion;
+        const auto data = ReadDriverCache(driver_cache_path, props, driver_cache_checksum);
         if (!data.empty()) {
             auto [result, cache] = device.createPipelineCacheUnique(
                 {.initialDataSize = data.size(), .pInitialData = data.data()});
@@ -441,7 +430,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             } else {
                 LOG_WARNING(Render_Vulkan, "Driver rejected cached pipelines: {}",
                             vk::to_string(result));
-                checksum.reset();
+                driver_cache_checksum.reset();
             }
         }
     }
@@ -452,12 +441,20 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         pipeline_cache = std::move(cache);
     }
     WarmUp();
-    if (!path.empty() && (!graphics_pipelines.empty() || !compute_pipelines.empty())) {
-        SaveDriverCache(path, device, *pipeline_cache, props.driverVersion, checksum);
+    if (!graphics_pipelines.empty() || !compute_pipelines.empty()) {
+        driver_cache_dirty = true;
+        Sync();
     }
 }
 
 PipelineCache::~PipelineCache() = default;
+
+void PipelineCache::Sync() {
+    if (!driver_cache_path.empty() && driver_cache_dirty.exchange(false)) {
+        SaveDriverCache(driver_cache_path, instance.GetDevice(), *pipeline_cache, driver_version,
+                        driver_cache_checksum);
+    }
+}
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;
@@ -486,7 +483,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                                       .count());
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
-        ++num_new_pipelines;
+        driver_cache_dirty = true;
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -525,7 +522,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                                       std::chrono::steady_clock::now() - compile_start)
                                       .count());
         RegisterPipelineData(compute_key, sdata);
-        ++num_new_pipelines;
+        driver_cache_dirty = true;
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = modules[0];
@@ -667,7 +664,9 @@ bool PipelineCache::RefreshGraphicsStages() {
     infos.fill(nullptr);
     modules.fill(nullptr);
 
-    bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (!bind_stage(HwStage::Fragment, SwStage::Fragment)) {
+        BuildRuntimeInfo(HwStage::Fragment, SwStage::Fragment);
+    }
 
     const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -793,14 +792,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                 .count(),
                             perm_idx != 0);
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
-
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
+    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     return module;
 }
 
@@ -832,23 +830,19 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     info.RefreshFlatBuf();
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
-    size_t perm_idx = program->modules.size();
-    u64 perm_hash = HashCombine(params.hash, perm_idx);
-
-    vk::ShaderModule module{};
-
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end()) {
+    const size_t perm_idx = std::distance(program->modules.begin(), it);
+    const u64 perm_hash = HashCombine(params.hash, perm_idx);
+    vk::ShaderModule module{};
+    if (it == program->modules.end() || !it->module) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
-        program->AddPermut(module, std::move(spec));
+        program->InsertPermut(module, std::move(spec), perm_idx);
     } else {
         info.AddBindings(binding);
         module = it->module;
-        perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = HashCombine(params.hash, perm_idx);
     }
     if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
         fetch_shader = &fetch;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <spirv/unified1/spirv.hpp11>
 #include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
@@ -19,7 +20,9 @@ namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 static constexpr u32 ShaderBinaryVersion = 11u;
 static constexpr u32 ShaderMetaVersion = 6u;
-static constexpr u32 PipelineKeyVersion = 3u;
+static constexpr u32 ComputeKeyVersion = 3u;
+static constexpr u32 LegacyGraphicsKeyVersion = 3u;
+static constexpr u32 GraphicsKeyVersion = 4u;
 
 template <typename T>
 static bool ReadVector(Reader& reader, T& values) {
@@ -52,7 +55,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
 
-    pldata.Write(Serialization::PipelineKeyVersion);
+    pldata.Write(Serialization::ComputeKeyVersion);
     pldata.Write(u32{1}); // compute
 
     key.Serialize(ar);
@@ -71,7 +74,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
 
-    pldata.Write(Serialization::PipelineKeyVersion);
+    pldata.Write(Serialization::GraphicsKeyVersion);
     pldata.Write(u32{0}); // graphics
 
     key.Serialize(ar);
@@ -173,6 +176,11 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
 }
 
 struct PipelineCache::WarmupBatch {
+    struct Stage {
+        const Program* program;
+        size_t perm_idx;
+    };
+
     struct Compute {
         ComputePipelineKey key;
         ComputePipeline::SerializationSupport data;
@@ -195,13 +203,15 @@ struct PipelineCache::WarmupBatch {
 
     std::vector<Compute> compute;
     std::vector<Graphics> graphics;
+    // Keep these across batches. Inserting another permutation may relocate the modules.
+    tsl::robin_map<u64, Stage> stages;
 };
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar, WarmupBatch& batch) {
     WarmupBatch::Compute job{};
     if (ar.Remaining() != sizeof(job.key.value) || !job.key.Deserialize(ar) ||
         !job.data.Deserialize(ar) || compute_pipelines.contains(job.key) ||
-        !LoadPipelineStage(job.key.value, Shader::SwStage::Compute, job.info, job.module,
+        !LoadPipelineStage(batch, job.key.value, Shader::SwStage::Compute, job.info, job.module,
                            nullptr)) {
         return false;
     }
@@ -232,9 +242,10 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);
+    sdata.Write(fragment);
 }
 
-bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
+bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar, bool legacy) {
     Serialization::Reader sdata{ar};
     if (ar.Remaining() < sizeof(vertex_attributes) + sizeof(vertex_bindings) + sizeof(divisors) +
                              sizeof(multisampling)) {
@@ -250,21 +261,61 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
         divisors.size() > divisors.capacity() || multisampling.pNext || multisampling.pSampleMask) {
         return false;
     }
-    return ReadVector(sdata, tcs) && ReadVector(sdata, tes) && ar.IsEoS();
+    return ReadVector(sdata, tcs) && ReadVector(sdata, tes) &&
+           (legacy || ReadVector(sdata, fragment)) && ar.IsEoS();
 }
 
-bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch) {
+static bool CompleteShader(std::span<const u32> words) {
+    if (words.size() <= 5 || words.front() != spv::MagicNumber || !words[3] || words[4] != 0) {
+        return false;
+    }
+    words = words.subspan(5);
+    bool entry_point = false;
+    while (!words.empty()) {
+        const auto op = static_cast<spv::Op>(words.front() & spv::OpCodeMask);
+        const u32 count = words.front() >> spv::WordCountShift;
+        if (!count || count > words.size()) {
+            return false;
+        }
+        entry_point |= op == spv::Op::OpEntryPoint;
+        if (count == words.size()) {
+            return entry_point && op == spv::Op::OpFunctionEnd && count == 1;
+        }
+        words = words.subspan(count);
+    }
+    return false;
+}
+
+bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch& batch,
+                                         bool legacy) {
     WarmupBatch::Graphics job{};
     if (ar.Remaining() < sizeof(job.key) || !job.key.Deserialize(ar) ||
         !job.key.stage_hashes[u32(Shader::SwStage::Vertex)] ||
         job.key.num_color_attachments > AmdGpu::NUM_COLOR_BUFFERS ||
-        graphics_pipelines.contains(job.key) || !job.data.Deserialize(ar)) {
+        graphics_pipelines.contains(job.key) || !job.data.Deserialize(ar, legacy)) {
+        return false;
+    }
+    const auto has_stage = [&](Shader::SwStage stage) {
+        return job.key.stage_hashes[u32(stage)] != 0;
+    };
+    const bool auxiliary_tess = job.key.prim_type == AmdGpu::PrimitiveType::RectList ||
+                                job.key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    // Version 3 omitted the generated discard shader. Rebuild ambiguous keys.
+    if ((legacy && profile.needs_clip_distance_emulation &&
+         !has_stage(Shader::SwStage::Fragment)) ||
+        has_stage(Shader::SwStage::Compute) ||
+        (auxiliary_tess && !has_stage(Shader::SwStage::TessellationControl) &&
+         !CompleteShader(job.data.tcs)) ||
+        (auxiliary_tess && !has_stage(Shader::SwStage::TessellationEval) &&
+         !CompleteShader(job.data.tes)) ||
+        (!job.data.fragment.empty() &&
+         (has_stage(Shader::SwStage::Fragment) || !CompleteShader(job.data.fragment)))) {
         return false;
     }
     for (u32 i = 0; i < MaxShaderStages; ++i) {
         const auto hash = job.key.stage_hashes[i];
-        if (hash && !LoadPipelineStage(hash, Shader::SwStage(i), job.infos[i], job.modules[i],
-                                       &job.fetch)) {
+        if (hash && !LoadPipelineStage(batch, hash, Shader::SwStage(i), job.infos[i],
+                                       job.modules[i], &job.fetch)) {
             return false;
         }
     }
@@ -273,9 +324,28 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, WarmupBatch
     return true;
 }
 
-bool PipelineCache::LoadPipelineStage(u64 hash, Shader::SwStage stage, const Shader::Info*& info,
-                                      vk::ShaderModule& module,
+bool PipelineCache::LoadPipelineStage(WarmupBatch& batch, u64 hash, Shader::SwStage stage,
+                                      const Shader::Info*& info, vk::ShaderModule& module,
                                       Shader::Gcn::FetchShaderData* fetch) {
+    const auto bind = [&](const WarmupBatch::Stage& cached) {
+        if (cached.program->info.sw_stage != stage) {
+            return false;
+        }
+        const auto& entry = cached.program->modules[cached.perm_idx];
+        if (!entry.module) {
+            return false;
+        }
+        info = &cached.program->info;
+        module = entry.module;
+        if (fetch && !entry.spec.fetch_shader_data.Empty()) {
+            *fetch = entry.spec.fetch_shader_data;
+        }
+        return true;
+    };
+    if (const auto it = batch.stages.find(hash); it != batch.stages.end()) {
+        return bind(it->second);
+    }
+
     std::vector<u8> meta;
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", hash),
                                        meta);
@@ -285,7 +355,14 @@ bool PipelineCache::LoadPipelineStage(u64 hash, Shader::SwStage stage, const Sha
     spec.info = &program->info;
     size_t perm_idx{};
     if (!LoadShaderMeta(ar, program->info, hash, spec, perm_idx) ||
-        program->info.sw_stage != stage) {
+        program->info.sw_stage != stage || program->info.hw_stage > Shader::HwStage::Compute ||
+        spec.runtime_info.sw_stage != stage ||
+        spec.runtime_info.hw_stage != program->info.hw_stage ||
+        spec.buffers.size() != program->info.buffers.size() ||
+        spec.images.size() != program->info.images.size() ||
+        spec.samplers.size() != program->info.samplers.size() ||
+        spec.fmasks.size() != program->info.fmasks.size() ||
+        spec.buffers.size() + spec.images.size() + spec.fmasks.size() > spec.bitset.size()) {
         return false;
     }
 
@@ -293,44 +370,35 @@ bool PipelineCache::LoadPipelineStage(u64 hash, Shader::SwStage stage, const Sha
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
                                        spv);
-    if (spv.size() < 5 || spv.front() != 0x07230203) {
-        return false;
-    }
-
-    // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
-    // at the exact position rather than append
-
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-        if (it != it_pgm.value()->modules.end()) {
-            // A matching permutation is valid only at its original index. A different index means
-            // the store holds entries from more than one cache generation, so this pipeline is
-            // left to compile at runtime.
-            const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            if (perm_idx != idx) {
-                LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
-                return false;
-            }
-            module = it->module;
-        } else {
-            module = CompileSPV(spv, instance.GetDevice());
+        const auto& existing = *it_pgm.value();
+        if (existing.info.sw_stage != stage || existing.info.hw_stage != program->info.hw_stage) {
+            return false;
+        }
+        const auto& entries = existing.modules;
+        const auto it = std::ranges::find(entries, spec, &Program::Module::spec);
+        if (it != entries.end()) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Cached permutation {} of {}_{:x} conflicts with index {}, skipping preload",
+                perm_idx, program->info.hw_stage, program->info.pgm_hash,
+                std::distance(entries.begin(), it));
+            return false;
         }
     }
-    info = &it_pgm.value()->info;
-    spec.info = info;
-    if (fetch && !spec.fetch_shader_data.Empty()) {
-        *fetch = spec.fetch_shader_data;
-    }
-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
-    return true;
+    auto* target = it_pgm.value().get();
+    spec.info = &target->info;
+    // Keep the metadata for a missing binary so runtime compilation repairs its original key.
+    const auto shader =
+        CompleteShader(spv) ? CompileSPV(spv, instance.GetDevice()) : vk::ShaderModule{};
+    target->InsertPermut(shader, std::move(spec), perm_idx);
+    const WarmupBatch::Stage cached{target, perm_idx};
+    batch.stages.emplace(hash, cached);
+    return bind(cached);
 }
 
 static unsigned WarmupThreads() {
@@ -401,20 +469,13 @@ void PipelineCache::WarmUp() {
     // Check if cache is compatible
     std::vector<u8> profile_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
-    if (!profile_data.empty()) {
-        Shader::Profile cached_profile{};
-        if (profile_data.size() == sizeof(cached_profile)) {
-            std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
+    if (profile_data.size() != sizeof(profile) ||
+        std::memcmp(profile_data.data(), &profile, sizeof(profile)) != 0) {
+        if (!profile_data.empty()) {
+            LOG_WARNING(Render, "Rebuilding incompatible pipeline cache");
         }
-        if (profile_data.size() != sizeof(cached_profile) || cached_profile != profile) {
-            LOG_WARNING(
-                Render,
-                "Pipeline cache isn't compatible with current system. Rebuilding the cache");
-            Storage::DataBase::Instance().Reset();
-            profile_data.clear();
-        }
-    }
-    if (profile_data.empty()) {
+        // A missing profile cannot establish compatibility of any remaining shader records.
+        Storage::DataBase::Instance().Reset();
         Storage::DataBase::Instance().FinishPreload();
 
         profile_data.resize(sizeof(profile));
@@ -441,15 +502,14 @@ void PipelineCache::WarmUp() {
 
             u32 version{};
             pldata.Read(version);
-            if (version != Serialization::PipelineKeyVersion) {
-                return;
-            }
-
             u32 is_compute{};
             pldata.Read(is_compute);
 
-            if ((is_compute == 1 && LoadComputePipeline(ar, batch)) ||
-                (is_compute == 0 && LoadGraphicsPipeline(ar, batch))) {
+            const bool legacy = version == Serialization::LegacyGraphicsKeyVersion;
+            if ((is_compute == 1 && version == Serialization::ComputeKeyVersion &&
+                 LoadComputePipeline(ar, batch)) ||
+                (is_compute == 0 && (version == Serialization::GraphicsKeyVersion || legacy) &&
+                 LoadGraphicsPipeline(ar, batch, legacy))) {
                 ++num_pipelines;
                 if (batch.Size() == 128) {
                     CompileBatch(batch, threads);
@@ -459,18 +519,15 @@ void PipelineCache::WarmUp() {
     CompileBatch(batch, threads);
 
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    LOG_INFO(Render, "Preloaded {} pipelines in {} ms (up to {} threads)", num_pipelines,
-             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), threads);
+    LOG_INFO(Render, "Preloaded {} pipelines in {} ms (up to {} thread{})", num_pipelines,
+             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), threads,
+             threads == 1 ? "" : "s");
     if (num_total_pipelines > num_pipelines) {
-        LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+        LOG_WARNING(Render, "Skipped {} stale pipeline records. Recompiling on demand",
                     num_total_pipelines - num_pipelines);
     }
 
     Storage::DataBase::Instance().FinishPreload();
-}
-
-void PipelineCache::Sync() {
-    Storage::DataBase::Instance().Close();
 }
 
 } // namespace Vulkan
@@ -493,7 +550,8 @@ bool Info::Deserialize(Serialization::Archive& ar) {
     info.Read(this, sizeof(Shader::InfoPersistent));
     return buffers.size() <= buffers.capacity() && images.size() <= images.capacity() &&
            samplers.size() <= samplers.capacity() && fmasks.size() <= fmasks.capacity() &&
-           ReadVector(info, flattened_ud_buf) && srt_info.Deserialize(ar);
+           ReadVector(info, flattened_ud_buf) && srt_info.Deserialize(ar) &&
+           flattened_ud_buf.size() == srt_info.flattened_bufsize_dw;
 }
 
 void Gcn::FetchShaderData::Serialize(Serialization::Archive& ar) const {
@@ -532,11 +590,14 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     }
     srt.Read(this, sizeof(*this));
     walker_func = nullptr;
-    if (walker_func_size > ar.Remaining()) {
+    if (flattened_bufsize_dw < NUM_USER_DATA_REGS || walker_func_size > ar.Remaining()) {
         return false;
     }
     if (walker_func_size) {
         walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
+        if (!walker_func) {
+            return false;
+        }
         ar.Advance(walker_func_size);
     }
 
