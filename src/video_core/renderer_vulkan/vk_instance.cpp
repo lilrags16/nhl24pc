@@ -687,8 +687,12 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    VmaAllocatorCreateFlags flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (supports_memory_budget) {
+        flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    }
     const VmaAllocatorCreateInfo allocator_info = {
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = flags,
         .physicalDevice = physical_device,
         .device = *device,
         .pVulkanFunctions = &functions,
@@ -729,66 +733,44 @@ void Instance::CollectDeviceParameters() {
                                             vendor_name, driver_name, api_version));
 }
 
+void Instance::UpdateMemoryBudget(u32 frame) const {
+    vmaSetCurrentFrameIndex(allocator, frame);
+}
+
 std::pair<u64, u64> Instance::QueryMemoryUsage() const {
-    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    vk::PhysicalDeviceMemoryProperties2 props = {
-        .pNext = supports_memory_budget ? &budget : nullptr,
-    };
-    physical_device.getMemoryProperties2(&props);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets;
+    vmaGetHeapBudgets(allocator, budgets.data());
     u64 used = 0;
     u64 total = 0;
     for (const size_t heap : valid_heaps) {
-        if (supports_memory_budget) {
-            used += budget.heapUsage[heap];
-            total += budget.heapBudget[heap];
-        } else {
-            total += props.memoryProperties.memoryHeaps[heap].size;
-        }
+        used += budgets[heap].usage;
+        total += budgets[heap].budget;
     }
     return {used, total};
 }
 
 void Instance::CollectPhysicalMemoryInfo() {
-    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    vk::PhysicalDeviceMemoryProperties2 props = {
-        .pNext = supports_memory_budget ? &budget : nullptr,
-    };
-    physical_device.getMemoryProperties2(&props);
-    const auto& memory_props = props.memoryProperties;
-    const size_t num_props = memory_props.memoryHeapCount;
-    total_memory_budget = 0;
-    u64 device_initial_usage = 0;
-    u64 local_memory = 0;
-    for (size_t i = 0; i < num_props; ++i) {
-        const bool is_device_local =
-            (memory_props.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) !=
-            vk::MemoryHeapFlags{};
-        if (!IsIntegrated() && !is_device_local) {
-            // Ignore non-device local memory on discrete GPUs.
-            continue;
+    for (u32 i = 0; i < memory_properties.memoryHeapCount; ++i) {
+        if (IsIntegrated() ||
+            (memory_properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+            valid_heaps.push_back(i);
         }
-        valid_heaps.push_back(i);
-        if (is_device_local) {
-            local_memory += memory_props.memoryHeaps[i].size;
-        }
-        if (supports_memory_budget) {
-            device_initial_usage += budget.heapUsage[i];
-            total_memory_budget += budget.heapBudget[i];
-            continue;
-        }
-        // If memory budget is not supported, use the size of the heap as the budget.
-        total_memory_budget += memory_props.memoryHeaps[i].size;
     }
-    if (!IsIntegrated()) {
-        // We reserve some memory for the system.
-        const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
-        total_memory_budget -= system_memory;
+    if (!supports_memory_budget) {
+        Diag::SetSessionInfo("memory", "allocator estimate, GC uses guest image sizes");
         return;
     }
-    // Leave at least 8 GB for the system on integrated GPUs.
-    const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
-    total_memory_budget =
-        static_cast<u64>(std::max<s64>(available_memory - 8_GB, static_cast<s64>(2_GB)));
+    const auto [used, budget] = QueryMemoryUsage();
+    if (!IsIntegrated()) {
+        total_memory_budget = budget - std::min<u64>(budget / 8, 1_GB);
+    } else {
+        // Keep system headroom on shared heaps, even if initial usage exceeds the budget.
+        const u64 available = budget - std::min(budget, used);
+        total_memory_budget = std::min<u64>(budget, available > 10_GB ? available - 8_GB : 2_GB);
+    }
+    Diag::SetSessionInfo("memory",
+                         fmt::format("driver usage {} MiB, budget {} MiB, GC limit {} MiB",
+                                     used >> 20, budget >> 20, total_memory_budget >> 20));
 }
 
 void Instance::CollectImageFormatInfo() {

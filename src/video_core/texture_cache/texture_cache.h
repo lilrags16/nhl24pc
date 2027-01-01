@@ -295,8 +295,8 @@ public:
         return false;
     }
 
-    /// Runs the garbage collector.
-    void RunGarbageCollector();
+    /// Returns whether the staging pool should also reclaim idle buffers.
+    [[nodiscard]] bool RunGarbageCollector();
 
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
@@ -403,7 +403,7 @@ private:
     }
 
     void UpdateMemoryThresholds(u64 budget);
-    void GarbageCollectImages();
+    bool GarbageCollectImages();
     void GarbageCollectSamplers();
 
     /// Remembers an image left alive beside a newer image at the same address.
@@ -430,6 +430,8 @@ private:
     std::mutex stale_aliases_mutex;
     absl::flat_hash_set<ImageId> stale_aliases;
     std::atomic<u64> guest_image_bytes{};
+    u64 gc_readback_bytes = 0;
+    bool critical_pressure = false;
     u64 gc_budget = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;

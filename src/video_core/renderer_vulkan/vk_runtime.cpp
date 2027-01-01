@@ -105,8 +105,8 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
         vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 }
 
-void Runtime::TickFrame() {
-    staging_pool.TickFrame();
+void Runtime::TickFrame(bool critical) {
+    staging_pool.TickFrame(critical);
 }
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,

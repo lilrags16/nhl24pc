@@ -32,7 +32,7 @@ public:
         return staging_pool;
     }
 
-    void TickFrame();
+    void TickFrame(bool critical);
 
     void CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                     std::span<const vk::BufferCopy> copies);

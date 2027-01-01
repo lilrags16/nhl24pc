@@ -502,7 +502,9 @@ public:
         return total_memory_budget;
     }
 
-    /// nhlport: current device memory use and budget of the heaps the allocator may use.
+    void UpdateMemoryBudget(u32 frame) const;
+
+    /// Current usage and budget across device-local heaps, or shared heaps on integrated GPUs.
     [[nodiscard]] std::pair<u64, u64> QueryMemoryUsage() const;
 
     /// Determines if a format is supported for a set of feature flags.

@@ -47,7 +47,7 @@ public:
     void FreeDeferred(const StagingBufferRef& ref);
 
     /// Releases idle memory.
-    void TickFrame();
+    void TickFrame(bool critical);
 
 private:
     struct Block {
@@ -74,8 +74,8 @@ private:
     StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred,
                                   bool unsynchronized);
 
-    void TrimRing(Ring& ring);
-    void TrimLarge(std::vector<LargeBuffer>& cache);
+    void TrimRing(Ring& ring, u64 idle_frames);
+    void TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames);
 
     void PublishStats() const;
 

@@ -471,8 +471,8 @@ void Rasterizer::Finish() {
 void Rasterizer::OnSubmit() {
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
-    texture_cache.RunGarbageCollector();
-    runtime.TickFrame();
+    const bool critical = texture_cache.RunGarbageCollector();
+    runtime.TickFrame(critical);
 }
 
 void Rasterizer::OnFence() {

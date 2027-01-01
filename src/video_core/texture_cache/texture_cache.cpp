@@ -97,13 +97,21 @@ static void WriteDownload(VAddr address, const Vulkan::StagingBufferRef& downloa
                                               download.size);
 }
 
+static constexpr u64 ReadbackBatchBytes = 32_MB;
+
+static u64 DownloadSize(const ImageInfo& info) {
+    const u64 bytes = u64{info.pitch} * info.size.height * info.size.depth * info.resources.layers *
+                      (info.num_bits / 8);
+    ASSERT(bytes <= info.guest_size);
+    return bytes;
+}
+
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
     if (download_images.empty()) {
         return;
     }
     constexpr size_t max_images = 16;
-    constexpr u64 max_bytes = 32_MB;
     SmallVector<std::pair<VAddr, Vulkan::StagingBufferRef>, max_images> batch;
     u64 pending_bytes = 0;
     const auto finish_batch = [&] {
@@ -122,7 +130,8 @@ void TextureCache::ProcessDownloadImages() {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             continue;
         }
-        if (batch.size() == max_images || pending_bytes + image.info.guest_size > max_bytes) {
+        if (batch.size() == max_images ||
+            pending_bytes + DownloadSize(image.info) > ReadbackBatchBytes) {
             finish_batch();
         }
         const auto download = RecordDownload(image, false);
@@ -134,9 +143,7 @@ void TextureCache::ProcessDownloadImages() {
 }
 
 Vulkan::StagingBufferRef TextureCache::RecordDownload(Image& image, bool deferred) {
-    const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
-                              image.info.resources.layers * (image.info.num_bits / 8);
-    ASSERT(download_size <= image.info.guest_size);
+    const u64 download_size = DownloadSize(image.info);
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, deferred);
     const vk::BufferImageCopy image_download = {
@@ -1292,9 +1299,10 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     tracker.UpdatePageWatchers(addr, size, PageOp::Untrack);
 }
 
-void TextureCache::GarbageCollectImages() {
+bool TextureCache::GarbageCollectImages() {
     u64 usage = guest_image_bytes.load(std::memory_order_relaxed);
     if (instance.CanReportMemoryUsage()) {
+        instance.UpdateMemoryBudget(static_cast<u32>(gc_tick));
         const auto [used, budget] = instance.QueryMemoryUsage();
         const auto limit = instance.GetTotalMemoryBudget();
         UpdateMemoryThresholds(limit == 0 ? budget : std::min(limit, budget));
@@ -1302,15 +1310,18 @@ void TextureCache::GarbageCollectImages() {
             usage = used;
         }
     }
-    if (usage < trigger_gc_memory) {
-        return;
-    }
-
     const bool pressured = usage >= pressure_gc_memory;
     const bool critical = usage >= critical_gc_memory;
+    if (critical != critical_pressure) {
+        critical_pressure = critical;
+        Diag::Eventf("memory",
+                     "{} critical pressure, {} {} MiB, threshold {} MiB, pending GC copies {} MiB",
+                     critical ? "entered" : "left", gc_budget ? "heap usage" : "guest images",
+                     usage >> 20, critical_gc_memory >> 20, gc_readback_bytes >> 20);
+    }
     const u64 min_age = critical ? 16 : pressured ? 80 : 160;
-    if (gc_tick < min_age) {
-        return;
+    if (usage < trigger_gc_memory || gc_tick < min_age) {
+        return critical;
     }
     size_t remaining = critical ? 40 : pressured ? 20 : 10;
     image_lru_cache.ForEachItemBelow(gc_tick - min_age, [&](Image& image) {
@@ -1319,16 +1330,24 @@ void TextureCache::GarbageCollectImages() {
             return false;
         }
         if (download) {
+            // Limit all outstanding copies, allowing a single oversized image to make progress.
+            if (gc_readback_bytes &&
+                gc_readback_bytes + DownloadSize(image.info) > ReadbackBatchBytes) {
+                return false;
+            }
             const auto staging = RecordDownload(image, true);
+            gc_readback_bytes += staging.size;
             scheduler.DeferOperation([this, address = image.info.guest_address, staging] {
                 WriteDownload(address, staging);
                 runtime.GetStagingPool().FreeDeferred(staging);
+                gc_readback_bytes -= staging.size;
             });
         }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
         FreeImage(slot_images.GetSlotId(image));
         return --remaining == 0;
     });
+    return critical;
 }
 
 void TextureCache::NoteStaleAlias(ImageId image_id) {
@@ -1384,11 +1403,12 @@ void TextureCache::GarbageCollectSamplers() {
     });
 }
 
-void TextureCache::RunGarbageCollector() {
+bool TextureCache::RunGarbageCollector() {
     CollectStaleAliases();
-    GarbageCollectImages();
+    const bool critical = GarbageCollectImages();
     GarbageCollectSamplers();
     ++gc_tick;
+    return critical;
 }
 
 // nhlport: NHL 24 (Frostbite) hands the same CMASK / HTILE memory to several render targets
