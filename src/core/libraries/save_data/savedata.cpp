@@ -1169,6 +1169,7 @@ Error PS4_SYSV_ABI sceSaveDataGetSaveDataMemory2(OrbisSaveDataMemoryGet2* getPar
     if (g_fw_ver > ElfInfo::FW_500) {
         slot_id = getParam->slotId;
     }
+    const auto update_lock = Backup::LockForMemoryUpdate();
     if (!SaveMemory::IsSaveMemoryInitialized(slot_id)) {
         LOG_INFO(Lib_SaveData, "called without save memory initialized");
         return Error::MEMORY_NOT_READY;
@@ -1541,6 +1542,7 @@ Error PS4_SYSV_ABI sceSaveDataSetSaveDataMemory2(const OrbisSaveDataMemorySet2* 
             data_num = setParam->dataNum;
         }
     }
+    const auto update_lock = Backup::LockForMemoryUpdate();
     if (!SaveMemory::IsSaveMemoryInitialized(slot_id)) {
         LOG_INFO(Lib_SaveData, "called without save memory initialized");
         return Error::MEMORY_NOT_READY;
@@ -1555,20 +1557,20 @@ Error PS4_SYSV_ABI sceSaveDataSetSaveDataMemory2(const OrbisSaveDataMemorySet2* 
             }
         }
     }
-    auto param = setParam->param;
-    if (param != nullptr) {
-        param->ToSFO(SaveMemory::GetParamSFO(slot_id));
-        try {
+    try {
+        if (const auto* param = setParam->param) {
+            param->ToSFO(SaveMemory::GetParamSFO(slot_id));
             SaveMemory::SaveSFO(slot_id);
-        } catch (const fs::filesystem_error& e) {
-            LOG_ERROR(Lib_SaveData, "Failed to save memory metadata: {}", e.what());
-            return Error::INTERNAL;
         }
+        if (const auto* icon = setParam->icon) {
+            SaveMemory::SetIcon(slot_id, icon->buf, icon->bufSize);
+        }
+    } catch (const fs::filesystem_error& e) {
+        LOG_ERROR(Lib_SaveData, "Failed to save memory metadata: {}", e.what());
+        return Error::INTERNAL;
     }
-
-    auto icon = setParam->icon;
-    if (icon != nullptr) {
-        SaveMemory::SetIcon(slot_id, icon->buf, icon->bufSize);
+    if (data || setParam->param || setParam->icon) {
+        SaveMemory::QueueBackup(slot_id);
     }
 
     return Error::OK;
@@ -1594,7 +1596,7 @@ sceSaveDataSetupSaveDataMemory(Libraries::UserService::OrbisUserServiceUserId us
         setParam.data = nullptr;
         setParam.param = param;
         setParam.icon = nullptr;
-        sceSaveDataSetSaveDataMemory2(&setParam);
+        return sceSaveDataSetSaveDataMemory2(&setParam);
     }
     return Error::OK;
 }
@@ -1616,6 +1618,7 @@ Error PS4_SYSV_ABI sceSaveDataSetupSaveDataMemory2(const OrbisSaveDataMemorySetu
         slot_id = setupParam->slotId;
     }
 
+    const auto update_lock = Backup::LockForMemoryUpdate();
     const auto& save_path = SaveMemory::GetSavePath(setupParam->userId, slot_id, g_game_serial);
     if (!Backup::RecoverRestores(save_path.parent_path())) {
         return Error::INTERNAL;
@@ -1691,6 +1694,7 @@ Error PS4_SYSV_ABI sceSaveDataSyncSaveDataMemory(OrbisSaveDataMemorySync* syncPa
         slot_id = syncParam->slotId;
     }
 
+    const auto update_lock = Backup::LockForMemoryUpdate();
     if (!SaveMemory::IsSaveMemoryInitialized(slot_id)) {
         LOG_INFO(Lib_SaveData, "called without save memory initialized");
         return Error::MEMORY_NOT_READY;

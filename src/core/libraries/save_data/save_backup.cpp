@@ -32,6 +32,7 @@ constexpr std::string_view backup_dir_old = "sce_backup_old";
 constexpr std::string_view restore_dir = "sce_shadps4_restore";
 
 static std::mutex g_backup_running_mutex;
+static std::mutex g_memory_update_mutex;
 static std::mutex g_backup_queue_mutex;
 static std::condition_variable g_backup_cv;
 static std::deque<BackupRequest> g_backup_queue;
@@ -142,7 +143,7 @@ static void Promote(const fs::path& staged, const fs::path& current, const fs::p
 }
 
 static void BackupSave(const fs::path& save_path) {
-    const auto lock = LockForWrite();
+    const std::scoped_lock lock{g_memory_update_mutex, g_backup_running_mutex};
     const auto current = save_path / backup_dir;
     const auto staged = save_path / backup_dir_tmp;
     const auto previous = save_path / backup_dir_old;
@@ -358,6 +359,10 @@ bool Restore(const fs::path& save_path) {
 
 std::unique_lock<std::mutex> LockForWrite() {
     return std::unique_lock{g_backup_running_mutex};
+}
+
+std::unique_lock<std::mutex> LockForMemoryUpdate() {
+    return std::unique_lock{g_memory_update_mutex};
 }
 
 WorkerStatus GetWorkerStatus() {

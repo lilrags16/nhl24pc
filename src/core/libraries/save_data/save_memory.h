@@ -12,6 +12,7 @@ class PSF;
 namespace Libraries::SaveData::SaveMemory {
 
 [[nodiscard]] bool PersistMemory(u32 slot_id);
+void QueueBackup(u32 slot_id);
 
 [[nodiscard]] std::string GetSaveDir(u32 slot_id);
 

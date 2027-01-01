@@ -53,6 +53,7 @@ bool RecoverRestores(const std::filesystem::path& title_path);
 bool Restore(const std::filesystem::path& save_path);
 
 std::unique_lock<std::mutex> LockForWrite();
+std::unique_lock<std::mutex> LockForMemoryUpdate();
 
 WorkerStatus GetWorkerStatus();
 

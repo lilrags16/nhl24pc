@@ -75,31 +75,33 @@ static bool LoadMemory(SlotData& data) {
     return true;
 }
 
+static void ReplaceFile(const fs::path& path, std::span<const u8> bytes) {
+    auto temp_path = path;
+    temp_path += ".tmp";
+    fs::create_directories(path.parent_path());
+    fs::remove(temp_path);
+    SCOPE_EXIT {
+        std::error_code ec;
+        fs::remove(temp_path, ec);
+    };
+    IOFile f{temp_path, Common::FS::FileAccessMode::Create};
+    if (!f.IsOpen() ||
+        (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), f.file) != bytes.size()) ||
+        !f.Commit() || fs::file_size(temp_path) != bytes.size()) {
+        throw fs::filesystem_error("Failed to write save file", temp_path,
+                                   std::error_code{errno ? errno : EIO, std::generic_category()});
+    }
+    f.Close();
+    fs::rename(temp_path, path);
+}
+
 static bool PersistMemory(SlotData& data) {
     const auto memory_path = data.folder_path / FilenameSaveDataMemory;
-    const auto temp_path = data.folder_path / "memory.dat.tmp";
     std::string err_msg;
     for (int attempt = 0; attempt < 10; ++attempt) {
         try {
             const auto backup_lck = Backup::LockForWrite();
-            fs::create_directories(data.folder_path);
-            fs::remove(temp_path);
-            SCOPE_EXIT {
-                std::error_code ec;
-                fs::remove(temp_path, ec);
-            };
-            IOFile f{temp_path, Common::FS::FileAccessMode::Create};
-            const auto& memory = data.memory_cache;
-            if (!f.IsOpen() ||
-                (!memory.empty() &&
-                 std::fwrite(memory.data(), 1, memory.size(), f.file) != memory.size()) ||
-                !f.Commit() || fs::file_size(temp_path) != memory.size()) {
-                throw fs::filesystem_error(
-                    "Failed to write save memory", temp_path,
-                    std::error_code{errno ? errno : EIO, std::generic_category()});
-            }
-            f.Close();
-            fs::rename(temp_path, memory_path);
+            ReplaceFile(memory_path, data.memory_cache);
             return true;
         } catch (const fs::filesystem_error& e) {
             err_msg = e.what();
@@ -185,22 +187,13 @@ void SetIcon(u32 slot_id, void* buf, size_t buf_size) {
     std::lock_guard lck{g_slot_mtx};
     const auto backup_lck = Backup::LockForWrite();
     const auto& data = g_attached_slots[slot_id];
-    const auto icon_path = data.folder_path / sce_sys / "icon0.png";
-    if (buf == nullptr) {
-        if (fs::exists(icon_path)) {
-            fs::remove(icon_path);
-        }
-        // Read the source through the mount stack so archive-backed base
-        // games can seed save-slot icons too.
-        if (auto bytes = g_mnt->ReadFile("/app0/sce_sys/save_data.png")) {
-            fs::create_directories(icon_path.parent_path());
-            IOFile dst(icon_path, Common::FS::FileAccessMode::Create);
-            dst.WriteRaw<u8>(bytes->data(), bytes->size());
-        }
+    const auto icon_path = data.folder_path / sce_sys / IconName;
+    if (buf) {
+        ReplaceFile(icon_path, {static_cast<const u8*>(buf), buf_size});
+    } else if (auto bytes = g_mnt->ReadFile("/app0/sce_sys/save_data.png")) {
+        ReplaceFile(icon_path, *bytes);
     } else {
-        IOFile file(icon_path, Common::FS::FileAccessMode::Create);
-        file.WriteRaw<u8>(buf, buf_size);
-        file.Close();
+        fs::remove(icon_path);
     }
 }
 
@@ -279,9 +272,14 @@ bool WriteMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {
         memory.clear();
         return false;
     }
+    return true;
+}
+
+void QueueBackup(u32 slot_id) {
+    std::lock_guard lk{g_slot_mtx};
+    const auto& data = g_attached_slots.at(slot_id);
     Backup::NewRequest(data.user_id, data.game_serial, GetSaveDir(slot_id),
                        Backup::OrbisSaveDataEventType::__DO_NOT_SAVE);
-    return true;
 }
 
 } // namespace Libraries::SaveData::SaveMemory
