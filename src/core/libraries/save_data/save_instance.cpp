@@ -60,7 +60,7 @@ fs::path SaveInstance::MakeDirSavePath(OrbisUserServiceUserId user_id, std::stri
 
 uint64_t SaveInstance::GetMaxBlockFromSFO(const PSF& psf) {
     const auto vec = psf.GetBinary(std::string{SaveParams::SAVEDATA_BLOCKS});
-    if (!vec.has_value()) {
+    if (!vec.has_value() || vec->size() < sizeof(uint64_t)) {
         return OrbisSaveDataBlocksMax;
     }
     auto value = vec.value();
@@ -106,7 +106,8 @@ SaveInstance::SaveInstance(int slot_num, Libraries::UserService::OrbisUserServic
 
     mount_point = "/savedata" + std::to_string(slot_num);
 
-    this->exists = fs::exists(param_sfo_path);
+    this->exists =
+        fs::exists(param_sfo_path) || fs::is_directory(Backup::MakeBackupPath(save_path));
     this->mounted = g_mnt->GetMount(mount_point) != nullptr;
 }
 
@@ -149,6 +150,13 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
         UNREACHABLE_MSG("Save instance is already mounted");
     }
     this->exists = fs::exists(param_sfo_path); // check again just in case
+    if (!exists && !dont_restore_backup && fs::is_directory(Backup::MakeBackupPath(save_path))) {
+        if (!Backup::Restore(save_path)) {
+            throw fs::filesystem_error("Cannot restore missing save metadata", save_path,
+                                       std::make_error_code(std::errc::io_error));
+        }
+        exists = true;
+    }
     if (!exists) {
         CreateFiles();
         if (copy_icon) {
@@ -168,14 +176,19 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
             throw fs::filesystem_error("Corrupted save data", corrupt_file_path,
                                        std::make_error_code(std::errc::illegal_byte_sequence));
         }
-        const bool readable = param_sfo.Open(param_sfo_path);
-        if ((flagged_corrupt || !readable) && !dont_restore_backup && Backup::Restore(save_path)) {
+        const bool readable = param_sfo.Open(param_sfo_path) && !param_sfo.GetEntries().empty();
+        if ((flagged_corrupt || !readable) && !dont_restore_backup &&
+            fs::is_directory(Backup::MakeBackupPath(save_path))) {
+            if (!Backup::Restore(save_path)) {
+                throw fs::filesystem_error("Failed to restore save", save_path,
+                                           std::make_error_code(std::errc::io_error));
+            }
             return SetupAndMount(read_only, copy_icon, ignore_corrupt, true);
         }
         // The flag only tells that the save was still mounted when the emulator went away. Without
         // a backup its files are all there is, so they stay in use, and parameters that are
         // missing are created again instead of being written back empty on unmount.
-        if (!readable || param_sfo.GetEntries().empty()) {
+        if (!readable) {
             LOG_WARNING(Lib_SaveData, "Rebuilding the parameters of save {}", dir_name);
             param_sfo = PSF();
             SetupDefaultParamSFO(param_sfo, dir_name, game_serial);

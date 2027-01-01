@@ -11,7 +11,7 @@ class PSF;
 
 namespace Libraries::SaveData::SaveMemory {
 
-void PersistMemory(u32 slot_id, bool lock = true);
+[[nodiscard]] bool PersistMemory(u32 slot_id);
 
 [[nodiscard]] std::string GetSaveDir(u32 slot_id);
 
@@ -35,8 +35,8 @@ void SetIcon(u32 slot_id, void* buf = nullptr, size_t buf_size = 0);
 // Save now or wait for the background thread to save
 void SaveSFO(u32 slot_id);
 
-void ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset);
+[[nodiscard]] bool ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset);
 
-void WriteMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset);
+[[nodiscard]] bool WriteMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset);
 
 } // namespace Libraries::SaveData::SaveMemory

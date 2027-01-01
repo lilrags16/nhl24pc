@@ -381,6 +381,9 @@ static Error saveDataMount(const OrbisSaveDataMount2* mount_info,
     {
         const auto save_path =
             SaveInstance::MakeDirSavePath(mount_info->userId, title_id, mount_info->dirName->data);
+        if (!Backup::RecoverRestores(save_path.parent_path())) {
+            return Error::INTERNAL;
+        }
         if (Backup::IsBackupExecutingFor(save_path) && g_fw_ver) {
             return Error::BACKUP_BUSY;
         }
@@ -502,9 +505,12 @@ static Error Umount(const OrbisSaveDataMountPoint* mountPoint, bool call_backup 
                 instance->Umount();
                 if (call_backup) {
                     Backup::StartThread();
-                    Backup::NewRequest(instance->GetUserId(), instance->GetTitleId(),
-                                       instance->GetDirName(),
-                                       OrbisSaveDataEventType::UMOUNT_BACKUP);
+                    if (!Backup::NewRequest(instance->GetUserId(), instance->GetTitleId(),
+                                            instance->GetDirName(),
+                                            OrbisSaveDataEventType::UMOUNT_BACKUP)) {
+                        instance.reset();
+                        return Error::BACKUP_BUSY;
+                    }
                 }
                 instance.reset();
                 return Error::OK;
@@ -559,7 +565,9 @@ Error PS4_SYSV_ABI sceSaveDataBackup(const OrbisSaveDataBackup* backup) {
         }
     }
 
-    Backup::NewRequest(backup->userId, title, dir_name, OrbisSaveDataEventType::BACKUP);
+    if (!Backup::NewRequest(backup->userId, title, dir_name, OrbisSaveDataEventType::BACKUP)) {
+        return Error::BACKUP_BUSY;
+    }
 
     return Error::OK;
 }
@@ -611,17 +619,21 @@ Error PS4_SYSV_ABI sceSaveDataCheckBackupData(const OrbisSaveDataCheckBackupData
         return Error::BACKUP_BUSY;
     }
 
+    if (!Backup::RecoverRestores(save_path.parent_path())) {
+        return Error::INTERNAL;
+    }
     const auto backup_path = Backup::MakeBackupPath(save_path);
     if (!fs::exists(backup_path)) {
         return Error::NOT_FOUND;
     }
 
+    const auto sfo_path = SaveInstance::GetParamSFOPath(backup_path);
+    PSF sfo;
+    if (!sfo.Open(sfo_path) || sfo.GetEntries().empty()) {
+        LOG_ERROR(Lib_SaveData, "Failed to read SFO at {}", fmt::UTF(backup_path.u8string()));
+        return Error::BROKEN;
+    }
     if (check->param != nullptr) {
-        PSF sfo;
-        if (!sfo.Open(backup_path / "sce_sys" / "param.sfo")) {
-            LOG_ERROR(Lib_SaveData, "Failed to read SFO at {}", fmt::UTF(backup_path.u8string()));
-            return Error::INTERNAL;
-        }
         check->param->FromSFO(sfo);
     }
 
@@ -745,6 +757,13 @@ Error PS4_SYSV_ABI sceSaveDataDelete(const OrbisSaveDataDelete* del) {
         }
     }
     const auto save_path = SaveInstance::MakeDirSavePath(del->userId, g_game_serial, dirName);
+    if (Backup::IsBackupExecutingFor(save_path)) {
+        return Error::BACKUP_BUSY;
+    }
+    if (!Backup::RecoverRestores(save_path.parent_path())) {
+        return Error::INTERNAL;
+    }
+    const auto lock = Backup::LockForWrite();
     try {
         if (fs::exists(save_path)) {
             fs::remove_all(save_path);
@@ -792,6 +811,9 @@ Error PS4_SYSV_ABI sceSaveDataDirNameSearch(const OrbisSaveDataDirNameSearchCond
                                         ? std::string_view{g_game_serial}
                                         : std::string_view{cond->titleId->data}};
     const auto save_path = SaveInstance::MakeTitleSavePath(cond->userId, title_id);
+    if (!Backup::RecoverRestores(save_path)) {
+        return Error::INTERNAL;
+    }
 
     if (!fs::exists(save_path)) {
         result->hitNum = 0;
@@ -805,9 +827,9 @@ Error PS4_SYSV_ABI sceSaveDataDirNameSearch(const OrbisSaveDataDirNameSearchCond
 
     for (const auto& path : fs::directory_iterator{save_path}) {
         auto dir_name = path.path().filename().string();
-        // skip non-directories, sce_* and directories without param.sfo
         if (fs::is_directory(path) && !dir_name.starts_with("sce_") &&
-            fs::exists(SaveInstance::GetParamSFOPath(path))) {
+            (fs::exists(SaveInstance::GetParamSFOPath(path)) ||
+             fs::exists(SaveInstance::GetParamSFOPath(Backup::MakeBackupPath(path))))) {
             dir_list.push_back(dir_name);
         }
     }
@@ -829,9 +851,12 @@ Error PS4_SYSV_ABI sceSaveDataDirNameSearch(const OrbisSaveDataDirNameSearchCond
         const auto dir_path = SaveInstance::MakeDirSavePath(cond->userId, title_id, dir_name);
         const auto sfo_path = SaveInstance::GetParamSFOPath(dir_path);
         PSF sfo;
-        if (!sfo.Open(sfo_path)) {
+        if (!sfo.Open(sfo_path) || sfo.GetEntries().empty()) {
             LOG_ERROR(Lib_SaveData, "Failed to read SFO: {}", fmt::UTF(sfo_path.u8string()));
-            ASSERT_MSG(false, "Failed to read SFO");
+            const auto backup_sfo = SaveInstance::GetParamSFOPath(Backup::MakeBackupPath(dir_path));
+            if (!sfo.Open(backup_sfo) || sfo.GetEntries().empty()) {
+                return Error::BROKEN;
+            }
         }
 
         size_t size = Common::FS::GetDirectorySize(dir_path);
@@ -974,7 +999,7 @@ Error PS4_SYSV_ABI sceSaveDataGetEventResult(const OrbisSaveDataEventParam*,
     }
 
     event->type = last_event->origin;
-    event->errorCode = 0;
+    event->errorCode = last_event->failed ? static_cast<s32>(Error::INTERNAL) : 0;
     event->userId = last_event->user_id;
     event->titleId.data.FromString(last_event->title_id);
     event->dirName.data.FromString(last_event->dir_name);
@@ -1149,7 +1174,9 @@ Error PS4_SYSV_ABI sceSaveDataGetSaveDataMemory2(OrbisSaveDataMemoryGet2* getPar
     LOG_DEBUG(Lib_SaveData, "called");
     auto data = getParam->data;
     if (data != nullptr) {
-        SaveMemory::ReadMemory(slot_id, data->buf, data->bufSize, data->offset);
+        if (!SaveMemory::ReadMemory(slot_id, data->buf, data->bufSize, data->offset)) {
+            return Error::INTERNAL;
+        }
     }
     auto param = getParam->param;
     if (param != nullptr) {
@@ -1346,6 +1373,9 @@ Error PS4_SYSV_ABI sceSaveDataRestoreBackupData(const OrbisSaveDataRestoreBackup
         return Error::BACKUP_BUSY;
     }
 
+    if (!Backup::RecoverRestores(save_path.parent_path())) {
+        return Error::INTERNAL;
+    }
     const auto backup_path = Backup::MakeBackupPath(save_path);
     if (!fs::exists(backup_path)) {
         return Error::NOT_FOUND;
@@ -1518,7 +1548,9 @@ Error PS4_SYSV_ABI sceSaveDataSetSaveDataMemory2(const OrbisSaveDataMemorySet2* 
     auto data = setParam->data;
     if (data != nullptr) {
         for (int i = 0; i < data_num; i++) {
-            SaveMemory::WriteMemory(slot_id, data[i].buf, data[i].bufSize, data[i].offset);
+            if (!SaveMemory::WriteMemory(slot_id, data[i].buf, data[i].bufSize, data[i].offset)) {
+                return Error::INTERNAL;
+            }
         }
     }
     auto param = setParam->param;
@@ -1578,6 +1610,9 @@ Error PS4_SYSV_ABI sceSaveDataSetupSaveDataMemory2(const OrbisSaveDataMemorySetu
     }
 
     const auto& save_path = SaveMemory::GetSavePath(setupParam->userId, slot_id, g_game_serial);
+    if (!Backup::RecoverRestores(save_path.parent_path())) {
+        return Error::INTERNAL;
+    }
     for (const auto& instance : g_mount_slots) {
         if (instance.has_value() && instance->GetSavePath() == save_path) {
             return Error::BUSY;
@@ -1655,10 +1690,14 @@ Error PS4_SYSV_ABI sceSaveDataSyncSaveDataMemory(OrbisSaveDataMemorySync* syncPa
     }
     LOG_DEBUG(Lib_SaveData, "called");
 
-    SaveMemory::PersistMemory(slot_id);
+    if (!SaveMemory::PersistMemory(slot_id)) {
+        return Error::INTERNAL;
+    }
     const auto& save_path = SaveMemory::GetSaveDir(slot_id);
-    Backup::NewRequest(syncParam->userId, g_game_serial, save_path,
-                       OrbisSaveDataEventType::SAVE_DATA_MEMORY_SYNC);
+    if (!Backup::NewRequest(syncParam->userId, g_game_serial, save_path,
+                            OrbisSaveDataEventType::SAVE_DATA_MEMORY_SYNC)) {
+        return Error::BACKUP_BUSY;
+    }
 
     return Error::OK;
 }

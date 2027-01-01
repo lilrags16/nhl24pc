@@ -30,7 +30,7 @@ enum class OrbisSaveDataEventType : u32 {
 };
 
 struct BackupRequest {
-    bool done{};
+    bool failed{};
 
     Libraries::UserService::OrbisUserServiceUserId user_id{};
     std::string title_id{};
@@ -48,6 +48,8 @@ void StopThread();
 bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::string_view title_id,
                 std::string_view dir_name, OrbisSaveDataEventType origin);
 
+bool RecoverRestores(const std::filesystem::path& title_path);
+
 bool Restore(const std::filesystem::path& save_path);
 
 std::unique_lock<std::mutex> LockForWrite();
@@ -59,8 +61,6 @@ bool IsBackupExecutingFor(const std::filesystem::path& save_path);
 std::filesystem::path MakeBackupPath(const std::filesystem::path& save_path);
 
 std::optional<BackupRequest> PopLastEvent();
-
-void PushBackupEvent(BackupRequest&& req);
 
 float GetProgress();
 

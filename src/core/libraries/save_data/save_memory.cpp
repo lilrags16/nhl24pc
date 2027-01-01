@@ -3,7 +3,9 @@
 
 #include "save_memory.h"
 
-#include <condition_variable>
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -14,6 +16,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "common/scope_exit.h"
 #include "common/singleton.h"
 #include "common/thread.h"
 #include "core/file_sys/fs.h"
@@ -45,40 +48,80 @@ struct SlotData {
 static std::mutex g_slot_mtx;
 static std::unordered_map<u32, SlotData> g_attached_slots;
 
-void PersistMemory(u32 slot_id, bool lock) {
-    std::unique_lock lck{g_slot_mtx, std::defer_lock};
-    if (lock) {
-        lck.lock();
+static bool LoadMemory(SlotData& data) {
+    if (!data.memory_cache.empty()) {
+        return true;
     }
-    auto& data = g_attached_slots[slot_id];
-    auto memoryPath = data.folder_path / FilenameSaveDataMemory;
-    fs::create_directories(memoryPath.parent_path());
-    const auto backup_lck = Backup::LockForWrite();
+    const auto lock = Backup::LockForWrite();
+    const auto memory_path = data.folder_path / FilenameSaveDataMemory;
+    std::error_code ec;
+    const auto size = fs::file_size(memory_path, ec);
+    if (ec == std::errc::no_such_file_or_directory) {
+        data.memory_cache.resize(data.memory_cache_size);
+        return true;
+    }
+    if (ec || size > data.memory_cache.max_size()) {
+        return false;
+    }
+    IOFile f{memory_path, Common::FS::FileAccessMode::Read};
+    if (!f.IsOpen()) {
+        return false;
+    }
+    data.memory_cache.resize(std::max<size_t>(data.memory_cache_size, size));
+    if (size && std::fread(data.memory_cache.data(), 1, size, f.file) != size) {
+        data.memory_cache.clear();
+        return false;
+    }
+    return true;
+}
 
-    int n = 0;
-    std::string errMsg;
-    while (n++ < 10) {
+static bool PersistMemory(SlotData& data) {
+    const auto memory_path = data.folder_path / FilenameSaveDataMemory;
+    const auto temp_path = data.folder_path / "memory.dat.tmp";
+    std::string err_msg;
+    for (int attempt = 0; attempt < 10; ++attempt) {
         try {
-            IOFile f;
-            int r = f.Open(memoryPath, Common::FS::FileAccessMode::Create);
-            if (f.IsOpen()) {
-                f.WriteRaw<u8>(data.memory_cache.data(), data.memory_cache.size());
-                f.Close();
-                return;
+            const auto backup_lck = Backup::LockForWrite();
+            fs::create_directories(data.folder_path);
+            fs::remove(temp_path);
+            SCOPE_EXIT {
+                std::error_code ec;
+                fs::remove(temp_path, ec);
+            };
+            IOFile f{temp_path, Common::FS::FileAccessMode::Create};
+            const auto& memory = data.memory_cache;
+            if (!f.IsOpen() ||
+                (!memory.empty() &&
+                 std::fwrite(memory.data(), 1, memory.size(), f.file) != memory.size()) ||
+                !f.Commit() || fs::file_size(temp_path) != memory.size()) {
+                throw fs::filesystem_error(
+                    "Failed to write save memory", temp_path,
+                    std::error_code{errno ? errno : EIO, std::generic_category()});
             }
-            const auto err = std::error_code{r, std::iostream_category()};
-            throw std::filesystem::filesystem_error{err.message(), err};
-        } catch (const std::filesystem::filesystem_error& e) {
-            errMsg = std::string{e.what()};
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            f.Close();
+            fs::rename(temp_path, memory_path);
+            return true;
+        } catch (const fs::filesystem_error& e) {
+            err_msg = e.what();
+            if (e.code() != std::errc::permission_denied || attempt == 9) {
+                break;
+            }
         }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     const MsgDialog::MsgDialogState dialog{MsgDialog::MsgDialogState::UserState{
         .type = MsgDialog::ButtonType::OK,
-        .msg = "Failed to persist save memory:\n" + errMsg + "\nat " +
-               Common::FS::PathToUTF8String(memoryPath),
+        .msg = "Failed to persist save memory:\n" + err_msg + "\nat " +
+               Common::FS::PathToUTF8String(memory_path),
     }};
     MsgDialog::ShowMsgDialog(dialog);
+    return false;
+}
+
+bool PersistMemory(u32 slot_id) {
+    std::lock_guard lk{g_slot_mtx};
+    auto& data = g_attached_slots.at(slot_id);
+    return LoadMemory(data) && PersistMemory(data);
 }
 
 std::string GetSaveDir(u32 slot_id) {
@@ -117,13 +160,16 @@ size_t SetupSaveMemory(Libraries::UserService::OrbisUserServiceUserId user_id, u
     SaveInstance::SetupDefaultParamSFO(data.sfo, GetSaveDir(slot_id), std::string{game_serial});
 
     auto param_sfo_path = SaveInstance::GetParamSFOPath(save_dir);
-    if (!fs::exists(param_sfo_path)) {
+    if (!fs::exists(param_sfo_path) && !fs::is_directory(Backup::MakeBackupPath(save_dir))) {
         return 0;
     }
 
-    if (!data.sfo.Open(param_sfo_path) || fs::exists(save_dir / CorruptFileName)) {
-        if (!Backup::Restore(save_dir)) { // Could not restore the backup
-            return 0;
+    if (!data.sfo.Open(param_sfo_path) || data.sfo.GetEntries().empty() ||
+        fs::exists(save_dir / CorruptFileName)) {
+        if (!Backup::Restore(save_dir) || !data.sfo.Open(param_sfo_path)) {
+            g_attached_slots.erase(slot_id);
+            throw fs::filesystem_error("Could not restore save memory", save_dir,
+                                       std::make_error_code(std::errc::io_error));
         }
     }
 
@@ -198,35 +244,44 @@ void SaveSFO(u32 slot_id) {
     }
 }
 
-void ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {
+bool ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {
     std::lock_guard lk{g_slot_mtx};
-    auto& data = g_attached_slots[slot_id];
-    auto& memory = data.memory_cache;
-    if (memory.empty()) { // Load file
-        memory.resize(data.memory_cache_size);
-        IOFile f{data.folder_path / FilenameSaveDataMemory, Common::FS::FileAccessMode::Read};
-        if (f.IsOpen()) {
-            f.Seek(0);
-            f.ReadSpan(std::span{memory});
-        }
+    auto& data = g_attached_slots.at(slot_id);
+    if (offset < 0 || (!buf && buf_size) || !LoadMemory(data)) {
+        return false;
     }
-    s64 read_size = buf_size;
-    if (read_size + offset > memory.size()) {
-        read_size = memory.size() - offset;
+    const auto& memory = data.memory_cache;
+    if (static_cast<size_t>(offset) > memory.size()) {
+        return false;
     }
-    std::memcpy(buf, memory.data() + offset, read_size);
+    const auto count = std::min(buf_size, memory.size() - offset);
+    if (count) {
+        std::memcpy(buf, memory.data() + offset, count);
+    }
+    return true;
 }
 
-void WriteMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {
+bool WriteMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {
     std::lock_guard lk{g_slot_mtx};
-    auto& data = g_attached_slots[slot_id];
+    auto& data = g_attached_slots.at(slot_id);
     auto& memory = data.memory_cache;
+    if (offset < 0 || (!buf && buf_size) || static_cast<size_t>(offset) > memory.max_size() ||
+        buf_size > memory.max_size() - offset || !LoadMemory(data)) {
+        return false;
+    }
     if (offset + buf_size > memory.size()) {
         memory.resize(offset + buf_size);
     }
-    std::memcpy(memory.data() + offset, buf, buf_size);
-    PersistMemory(slot_id, false);
+    if (buf_size) {
+        std::memcpy(memory.data() + offset, buf, buf_size);
+    }
+    if (!PersistMemory(data)) {
+        memory.clear();
+        return false;
+    }
     Backup::NewRequest(data.user_id, data.game_serial, GetSaveDir(slot_id),
                        Backup::OrbisSaveDataEventType::__DO_NOT_SAVE);
+    return true;
 }
+
 } // namespace Libraries::SaveData::SaveMemory
