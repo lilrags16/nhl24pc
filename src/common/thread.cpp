@@ -156,7 +156,7 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
         .tv_sec = duration.count() / 1'000'000'000,
         .tv_nsec = duration.count() % 1'000'000'000,
     };
-    timespec remain;
+    timespec remain{};
     int ret;
     while ((ret = nanosleep(&request, &remain)) < 0 && errno == EINTR) {
         if (interruptible) {
@@ -165,7 +165,9 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
         request = remain;
     }
     if (remaining) {
-        *remaining = std::chrono::nanoseconds(remain.tv_sec * 1'000'000'000 + remain.tv_nsec);
+        *remaining = ret == 0
+                         ? std::chrono::nanoseconds::zero()
+                         : std::chrono::nanoseconds(remain.tv_sec * 1'000'000'000 + remain.tv_nsec);
     }
     return ret == 0 || errno != EINTR;
 }
@@ -236,17 +238,20 @@ void SetThreadName(void* thread, const char* name) {
 AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval)
     : target_interval(target_interval) {}
 
-void AccurateTimer::Start() {
-    const auto begin_sleep = std::chrono::high_resolution_clock::now();
+void AccurateTimer::Start(bool reset_after_stall) {
+    const auto begin_sleep = std::chrono::steady_clock::now();
     if (total_wait.count() > 0) {
         AccurateSleep(total_wait, nullptr, false);
     }
-    start_time = std::chrono::high_resolution_clock::now();
+    start_time = std::chrono::steady_clock::now();
     total_wait -= std::chrono::duration_cast<std::chrono::nanoseconds>(start_time - begin_sleep);
+    if (reset_after_stall && total_wait < -target_interval) {
+        total_wait = {};
+    }
 }
 
 void AccurateTimer::End() {
-    auto now = std::chrono::high_resolution_clock::now();
+    const auto now = std::chrono::steady_clock::now();
     total_wait +=
         target_interval - std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time);
 }

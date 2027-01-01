@@ -698,7 +698,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     u32 trigger_poll = 0;
     while (!token.stop_requested()) {
-        timer.Start();
+        timer.Start(true);
 
         // nhlport: file-based RenderDoc capture trigger, checked twice a second.
         if (++trigger_poll % 30 == 0 && Diag::Enabled()) {

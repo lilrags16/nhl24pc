@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -752,13 +753,10 @@ public:
     SETTING_FORWARD_BOOL_READONLY(m_gpu, InlineFetchShader, inline_fetch_shader)
 
     u32 GetVblankFrequency() {
-        if (m_gpu.vblank_frequency.value < 30) {
-            return 30;
-        }
-        return m_gpu.vblank_frequency.get();
+        return std::clamp(m_gpu.vblank_frequency.get(), 30u, 360u);
     }
     void SetVblankFrequency(const u32& v, bool is_specific = false) {
-        u32 val = v < 30 ? 30 : v;
+        const u32 val = std::clamp(v, 30u, 360u);
         if (is_specific) {
             m_gpu.vblank_frequency.game_specific_value = val;
         } else {
