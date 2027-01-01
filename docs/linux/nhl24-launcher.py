@@ -250,9 +250,7 @@ def save_kbd(b):
         if a not in done:
             lines.insert(kbd_end, '%s = %s' % (a, b[a]))
             kbd_end += 1
-    os.makedirs(os.path.dirname(KBD_INI), exist_ok=True)
-    with open(KBD_INI, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines) + '\n')
+    core.write_atomic(KBD_INI, ('\n'.join(lines) + '\n').encode('utf-8'))
 
 
 def open_path(p):

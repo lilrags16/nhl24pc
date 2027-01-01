@@ -16,8 +16,8 @@
 # Game patches are found by byte signatures, checked before writing, and work on
 # CUSA37934 (EU) and CUSA37933 (US), versions 1.00 and 1.60.
 
-import fcntl, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
-from contextlib import contextmanager
+import fcntl, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile, time
+from contextlib import contextmanager, suppress
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 REPO_ROOT = os.path.realpath(os.path.join(ROOT, '..', '..'))
@@ -111,8 +111,7 @@ def ensure_input_bindings():
     else:
         bindings = defaults.partition(header)[2].strip()
         if bindings:
-            with open(path, 'ab') as f:
-                f.write(b'\n\n' + bindings + b'\n')
+            write_atomic(path, current + b'\n\n' + bindings + b'\n')
 
 
 def config_templates():
@@ -238,10 +237,33 @@ def read_json(path):
         return None
 
 
+def write_atomic(path, data):
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    try:
+        mode = os.stat(path).st_mode
+        if not stat.S_ISREG(mode) or not os.access(path, os.W_OK):
+            raise PermissionError(path)
+    except FileNotFoundError:
+        mode = None
+    tmp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            if mode is not None:
+                os.fchmod(tmp.fileno(), mode & 0o777)
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp.name)
+
+
 def write_json(path, obj, compact=False):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(obj, f, separators=(',', ':') if compact else None, indent=None if compact else 2)
+    data = json.dumps(obj, separators=(',', ':') if compact else None, indent=None if compact else 2)
+    write_atomic(path, data.encode('utf-8'))
 
 
 def known_res(b):
@@ -372,24 +394,36 @@ def russian_state(eb):
 
 def sfo_from_bytes(d):
     r = {}
-    if len(d) < 20 or d[1:4] != b'PSF':
+    if len(d) < 20 or d[:4] != b'\0PSF':
         return r
-    key_start, data_start, n = struct.unpack_from('<III', d, 8)
+    version, key_start, data_start, n = struct.unpack_from('<IIII', d, 4)
+    if version not in (0x100, 0x101) or not 20 + n * 16 <= key_start <= data_start <= len(d):
+        return {}
     for i in range(n):
         e = 20 + i * 16
-        ko, fmt, ln, _, do = struct.unpack_from('<HHIII', d, e)
+        ko, fmt, ln, capacity, do = struct.unpack_from('<HHIII', d, e)
         k0 = key_start + ko
-        k1 = d.index(b'\0', k0)
-        key = d[k0:k1].decode('ascii', 'replace')
+        k1 = d.find(b'\0', k0, data_start)
         v0 = data_start + do
-        if fmt == 0x0404:
+        if k1 <= k0 or ln > capacity or v0 + capacity > len(d):
+            return {}
+        key = d[k0:k1].decode('ascii', 'replace')
+        if key in r:
+            return {}
+        if fmt == 0x0404 and ln == 4:
             r[key] = struct.unpack_from('<I', d, v0)[0]
+        elif fmt == 0x0204 and b'\0' in d[v0:v0 + ln]:
+            r[key] = d[v0:v0 + ln].partition(b'\0')[0].decode('utf-8', 'replace')
+        elif fmt == 0x0004:
+            r[key] = d[v0:v0 + ln]
         else:
-            r[key] = d[v0:v0 + ln].decode('utf-8', 'replace').rstrip('\0')
+            return {}
     return r
 
 
 def sfo_file(path):
+    if not os.path.isfile(path):
+        return {}
     try:
         with open(path, 'rb') as f:
             return sfo_from_bytes(f.read())
@@ -400,16 +434,15 @@ def sfo_file(path):
 # ---------------- emulator config / settings ----------------
 
 def set_config(values):
-    if not os.path.isfile(CONFIG):
-        tpl = next((p for p in config_templates() if os.path.isfile(p)), None)
-        if not tpl:
+    source = CONFIG
+    if not os.path.isfile(source):
+        source = next((p for p in config_templates() if os.path.isfile(p)), None)
+        if not source:
             raise RuntimeError('no emulator config template was found')
-        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-        shutil.copy(tpl, CONFIG)
 
-    config = read_json(CONFIG)
+    config = read_json(source)
     if not isinstance(config, dict):
-        raise RuntimeError('invalid JSON in %s' % CONFIG)
+        raise RuntimeError('invalid JSON in %s' % source)
     sections = {
         'console_language': 'General', 'neo_mode': 'General',
         'extra_dmem_in_mbytes': 'General', 'show_fps_counter': 'General',
@@ -599,11 +632,17 @@ def pkg_info(pkg):
 def check_target(target, paths):
     if not os.path.lexists(target):
         return
-    if (os.path.islink(target) or not os.path.isdir(target) or os.path.ismount(target)
-            or (os.listdir(target) and not os.path.isfile(os.path.join(target, 'eboot.bin')))
-            or sfo_file(os.path.join(target, 'sce_sys', 'param.sfo')).get('TITLE_ID') not in (*KNOWN_TITLES, None)):
+    if os.path.islink(target) or not os.path.isdir(target) or os.path.ismount(target):
         raise RuntimeError(localized('Cannot replace this directory. Check its contents first: ',
                                      'Проверьте содержимое папки перед заменой: ') + target)
+    if os.listdir(target):
+        metadata = os.path.join(target, 'sce_sys', 'param.sfo')
+        sfo = sfo_file(metadata) if os.path.realpath(metadata) == metadata else {}
+        if (not os.path.isfile(os.path.join(target, 'eboot.bin'))
+                or sfo.get('TITLE_ID') not in KNOWN_TITLES
+                or sfo.get('CATEGORY') != ('gp' if target == UPDATE else 'gd')):
+            raise RuntimeError(localized('Unrecognized or incomplete installation. Move this folder aside first: ',
+                                         'Неизвестная или неполная установка. Сначала переместите папку: ') + target)
     if any(path.startswith(target + os.sep) or os.path.realpath(path).startswith(target + os.sep)
            for path in paths):
         raise RuntimeError(localized('Move the PKG outside this directory before installing: ',
