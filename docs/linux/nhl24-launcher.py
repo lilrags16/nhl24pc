@@ -76,7 +76,7 @@ T = {
     kbdNames=['Cross (X)', 'Circle (O)', 'Square', 'Triangle', 'L1', 'R1', 'L2', 'R2', 'L3 (left stick click)', 'R3 (right stick click)',
               'Options', 'Touchpad', 'D-pad up', 'D-pad down', 'D-pad left', 'D-pad right', 'Left stick up', 'Left stick down',
               'Left stick left', 'Left stick right', 'Right stick up', 'Right stick down', 'Right stick left', 'Right stick right'],
-    weakDone='Weak PC preset is set:\n1080p (720p on 4 GB cards), FPS cap 60, FSR on and stable mode on.\n\nPress PLAY.',
+    weakDone='Weak PC preset applied.\n{0}p, 60 FPS cap, FSR and stable mode on.\n\nPress PLAY.',
     reportDone='Crash report saved:\n{0}\n\nAttach it to a GitHub issue and describe what you were doing when the game crashed.',
     reportFail='Could not create the crash report: ',
     crashAsk='\n\nCreate a crash report (zip on the Desktop) to send to the author?',
@@ -138,7 +138,7 @@ T = {
               'R3 (нажатие правого стика)', 'Options', 'Тачпад', 'Крестовина вверх', 'Крестовина вниз', 'Крестовина влево',
               'Крестовина вправо', 'Левый стик вверх', 'Левый стик вниз', 'Левый стик влево', 'Левый стик вправо',
               'Правый стик вверх', 'Правый стик вниз', 'Правый стик влево', 'Правый стик вправо'],
-    weakDone='Пресет «Слабый ПК» выставлен:\n1080p (720p на картах 4 ГБ), лимит 60 FPS, FSR и стабильный режим вкл.\n\nЖми ИГРАТЬ.',
+    weakDone='Пресет «Слабый ПК» применён.\n{0}p, лимит 60 FPS, FSR и стабильный режим вкл.\n\nЖми ИГРАТЬ.',
     reportDone='Отчёт о вылете сохранён:\n{0}\n\nПриложи его к issue на GitHub и опиши, что делал, когда игра вылетела.',
     reportFail='Не удалось создать отчёт: ',
     crashAsk='\n\nСоздать отчёт о вылете (zip на рабочем столе), чтобы отправить автору?',
@@ -998,13 +998,13 @@ class App:
     # ----- handlers -----
     def on_weak(self):
         v = core.vram_gb()
-        self.cb_res.select(0 if 0 < v <= 4 else 1)
+        self.cb_res.select(0 if core.small_display(core.screen_size()) or 0 < v <= 4 else 1)
         self.cb_fps.select(0)
         self.chk_pro.set(False)
         self.chk_fsr.set(True)
         self.chk_diag.set(False)
         self.chk_stable.set(True)
-        self.msg(self.L('weakDone'))
+        self.msg(self.L('weakDone').format(RES_KEYS[self.cb_res.index]))
 
     def on_close(self):
         if self.installer:
@@ -1042,6 +1042,7 @@ class App:
             self.msg(self.L('installFail').format(e))
             return
         os.set_blocking(self.installer.stdout.fileno(), False)
+        self.refresh_defaults = not os.path.isfile(os.path.join(core.GAME, 'eboot.bin'))
         self.close_after_install = False
         self.progress = ''
         self.install_output = b''
@@ -1079,6 +1080,10 @@ class App:
         self.has_update = (os.path.isfile(os.path.join(core.UPDATE, 'eboot.bin')) or
                            self.sfo.get('APP_VER') == '01.60')
         self.chk_ru.enabled = self.has_update
+        if code == 0 and self.refresh_defaults:
+            settings = core.load_settings()
+            self.cb_res.select(RES_KEYS.index(str(settings['resolution'])))
+            self.cb_fps.select(FPS_VALS.index(int(settings['fps'])))
         self.apply_language()
         if code == 0:
             self.msg(self.L('installDone'))

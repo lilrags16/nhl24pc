@@ -434,6 +434,8 @@ def set_config(values):
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
     j = read_json(SETTINGS)
+    if not isinstance(j, dict) and small_display(screen_size()):
+        s.update(resolution='720', fps=60)
     if isinstance(j, dict):
         s.update({k: v for k, v in j.items() if k in s})
         if 'pad_mode' not in j and isinstance(j.get('pad_compat'), bool):
@@ -494,8 +496,15 @@ def physical_cores():
     return (os.cpu_count() or 0) // 2
 
 
+def small_display(size):
+    w, h = size
+    return w <= 1280 and h <= 800
+
+
 def best_resolution():
     w, h = screen_size()
+    if small_display((w, h)):
+        return '720'
     wide10 = h > 0 and abs(w / h - 1.6) < 0.02
     v = vram_gb()
     if 0 < v <= 4:
@@ -833,11 +842,12 @@ def cmd_desktop(args):
 def configure_install(res):
     say('\n== Настройки эмулятора ==', 'head')
     cores = physical_cores()
-    fps = 60 if not cores else 120 if cores >= 8 else 90 if cores >= 6 else 60
+    fps = 60 if small_display(screen_size()) or not cores else 120 if cores >= 8 else 90 if cores >= 6 else 60
     v = vram_gb()
     say('Видеопамять: %s ГБ, ядер: %s -> лимит FPS %d.' % (v or '?', cores or '?', fps))
     set_config({'readbacks_mode': 1, 'present_mode': 'Immediate', 'vblank_frequency': fps,
-                'neo_mode': False, 'extra_dmem_in_mbytes': 3500, 'full_screen': True,
+                'neo_mode': False, 'extra_dmem_in_mbytes': 0 if res in ('720', '1080', '1200') else 3500,
+                'full_screen': True,
                 'hdr_allowed': False, 'show_splash': True})
     s = load_settings()
     s.update({'resolution': res, 'fps': fps})
