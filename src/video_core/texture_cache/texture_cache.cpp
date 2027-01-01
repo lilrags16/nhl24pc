@@ -17,7 +17,6 @@
 #include "common/thread.h"
 #include "video_core/perf_counters.h"
 #include "common/debug.h"
-#include "common/div_ceil.h"
 #include "common/hash.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -159,13 +158,16 @@ Vulkan::StagingBufferRef TextureCache::RecordDownload(Image& image, bool deferre
     return download;
 }
 
+static u64 HashGuestImage(const ImageInfo& info) {
+    return XXH3_64bits(std::bit_cast<const u8*>(info.guest_address), info.guest_size);
+}
+
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    if (image.hash == 0) {
-        // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.hash = XXH3_64bits(addr, image.info.guest_size);
+    // Keep the first snapshot until the shared pages are tracked again.
+    if (False(image.flags & ImageFlagBits::Dirty)) {
+        image.hash = HashGuestImage(image.info);
+        image.flags |= ImageFlagBits::MaybeCpuDirty;
     }
-    image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
 }
 
@@ -804,31 +806,16 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
-    SmallVector<ImageId, 8> image_ids;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
-                         [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
-
+    // Every exact match starts in the first bucket, even for a multi-page image.
     ImageId image_id{};
-
-    // Check for a perfect match first
-    for (const auto& cache_id : image_ids) {
-        auto& cache_image = slot_images[cache_id];
-        if (cache_image.info.guest_address != info.guest_address) {
-            continue;
-        }
-        if (cache_image.info.guest_size != info.guest_size) {
-            continue;
-        }
-        if (cache_image.info.size != info.size ||
-            cache_image.info.UsesAltTiling() != info.UsesAltTiling()) {
-            continue;
-        }
-        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
-            (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
-            continue;
-        }
-        if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
-            continue;
+    ForEachImageWithAddress(info.guest_address, [&](ImageId cache_id, Image& cache_image) {
+        const auto& cached = cache_image.info;
+        if (cached.guest_address != info.guest_address || cached.guest_size != info.guest_size ||
+            cached.size != info.size || cached.UsesAltTiling() != info.UsesAltTiling() ||
+            (cached.type != info.type && info.size != Extent3D{1, 1, 1}) ||
+            (exact_fmt && info.pixel_format != cached.pixel_format) ||
+            !IsVulkanFormatCompatible(cached.pixel_format, info.pixel_format)) {
+            return;
         }
         if (image_id) {
             // nhlport: two cached images match the same address and size (aliases that were
@@ -851,12 +838,16 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             NoteStaleAlias(image_id);
         }
         image_id = cache_id;
-    }
+    });
 
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
     if (!image_id) {
+        // Resolving an overlap may change the page table, so collect the IDs first.
+        SmallVector<ImageId, 8> image_ids;
+        ForEachImageInRegion(info.guest_address, info.guest_size,
+                             [&](ImageId id, Image&) { image_ids.push_back(id); });
         for (const auto& cache_id : image_ids) {
             view_mip = -1;
             view_slice = -1;
@@ -1066,24 +1057,10 @@ void TextureCache::RefreshImage(Image& image) {
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
 
-    if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
-        False(image.flags & ImageFlagBits::CpuDirty)) {
-        // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
-        if (image.hash == hash) {
-            image.flags &= ~ImageFlagBits::MaybeCpuDirty;
-            return;
-        }
-        image.hash = hash;
+    if ((image.flags & ImageFlagBits::Dirty) == ImageFlagBits::MaybeCpuDirty &&
+        image.hash == HashGuestImage(image.info)) {
+        image.flags &= ~ImageFlagBits::MaybeCpuDirty;
+        return;
     }
 
     const u32 num_layers = image.info.resources.layers;
@@ -1458,7 +1435,10 @@ void TextureCache::LinkMeta(Image& image, MetaType type, VAddr address, s32 init
         link = address;
         ++it->second.refs;
     }
-    if (inserted || new_link) {
+    // The bound target determines the metadata format. Aliases still share the clear state.
+    if (inserted || new_link || it->second.type != type) {
+        it->second.type = type;
+        it->second.shader_read = type == MetaType::CMask && IsMetaShaderRead(address);
         const auto& i = image.info;
         it->second.owner = fmt::format("{}x{} {} mips {} layers {} @ {:#x}{}", i.size.width,
                                        i.size.height, vk::to_string(i.pixel_format),
