@@ -25,6 +25,7 @@ struct Liverpool;
 
 namespace Vulkan {
 class Runtime;
+struct StagingBufferRef;
 }
 
 namespace VideoCore {
@@ -363,8 +364,7 @@ private:
         }
     }
 
-    /// Copies image memory back to CPU.
-    void DownloadImageMemory(ImageId image_id, bool sync = false);
+    Vulkan::StagingBufferRef RecordDownload(Image& image, bool deferred);
 
     /// Register image in the page table
     void RegisterImage(ImageId image);

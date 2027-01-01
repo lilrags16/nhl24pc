@@ -82,24 +82,54 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 
 TextureCache::~TextureCache() = default;
 
+static void WriteDownload(VAddr address, const Vulkan::StagingBufferRef& download) {
+    download.Invalidate();
+    Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address), download.mapped,
+                                              download.size);
+}
+
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
-    for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id, true);
+    if (download_images.empty()) {
+        return;
     }
+    constexpr size_t max_images = 16;
+    constexpr u64 max_bytes = 32_MB;
+    SmallVector<std::pair<VAddr, Vulkan::StagingBufferRef>, max_images> batch;
+    u64 pending_bytes = 0;
+    const auto finish_batch = [&] {
+        if (batch.empty()) {
+            return;
+        }
+        scheduler.Finish();
+        for (const auto& [address, download] : batch) {
+            WriteDownload(address, download);
+        }
+        batch.clear();
+        pending_bytes = 0;
+    };
+    for (const ImageId image_id : download_images) {
+        Image& image = slot_images[image_id];
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
+        if (batch.size() == max_images || pending_bytes + image.info.guest_size > max_bytes) {
+            finish_batch();
+        }
+        const auto download = RecordDownload(image, false);
+        batch.emplace_back(image.info.guest_address, download);
+        pending_bytes += download.size;
+    }
+    finish_batch();
     download_images.clear();
 }
 
-void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
-    Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::GpuModified)) {
-        return;
-    }
+Vulkan::StagingBufferRef TextureCache::RecordDownload(Image& image, bool deferred) {
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
     const auto download =
-        runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);
+        runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, deferred);
     const vk::BufferImageCopy image_download = {
         .bufferOffset = download.offset,
         .bufferRowLength = image.info.pitch,
@@ -116,20 +146,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
-    if (sync) {
-        scheduler.Finish();
-        download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
-                                                  download.mapped, download_size);
-    } else {
-        scheduler.DeferPriorityOperation(
-            [this, device_addr = image.info.guest_address, download, download_size] {
-                download.Invalidate();
-                Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
-                                                          download.mapped, download_size);
-                runtime.GetStagingPool().FreeDeferred(download);
-            });
-    }
+    return download;
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
@@ -1321,7 +1338,11 @@ void TextureCache::GarbageCollectImages() {
         --num_deletions;
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
-            DownloadImageMemory(image_id);
+            const auto staging = RecordDownload(image, true);
+            scheduler.DeferOperation([this, address = image.info.guest_address, staging] {
+                WriteDownload(address, staging);
+                runtime.GetStagingPool().FreeDeferred(staging);
+            });
         }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
         FreeImage(image_id);
