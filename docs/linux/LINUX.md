@@ -136,6 +136,12 @@ Click **Install PKG** and select the base-game PKG. After it finishes, use the s
 the 01.60 update. The installer checks the package type and region and extracts updates into the
 `game-UPDATE/` overlay. Click **PLAY** to start.
 
+For versions 01.00 and 01.60 the replay fix runs in memory. The emulator checks the title ID
+and looks for one matching instruction sequence in executable segments. It skips the change
+if the sequence is missing, appears more than once or was already patched. The emulator
+recognizes the old stock entries in `user/patches/nhl24.xml` and leaves the file intact.
+Other launcher options such as render resolution may still modify the installed executable.
+
 The base and update must have the same title ID, either `CUSA37933` or `CUSA37934`.
 Keep the PKGs outside the installation folders. The launcher needs free space for the combined
 PKG sizes plus 5 GiB and may need more for compressed files. It stages the new files while
@@ -207,6 +213,21 @@ Logs are stored in `user/log/`:
 - `shad_log.txt` is the emulator log.
 - `linux_run.log` captures launcher output.
 - `extract.log` and `install-gui.log` cover package installation.
+
+## Diagnosing a crash or stutter
+
+Enable **Diagnostics (detailed log)** before starting a session, reproduce the problem, then
+choose **Crash log**. The launcher creates a local ZIP on your desktop or in your home folder.
+It includes recent log output, selected settings, and up to 1 MiB each of the frame timing
+and thread activity CSVs. The launcher masks common paths, usernames and Bluetooth addresses.
+Review the contents before sharing. Nothing is uploaded automatically.
+
+In `user/log/nhl24_diag.log`, look for `memory` events around a slowdown and `gpu failure` for a
+failed Vulkan operation. On supported drivers, diagnostic mode also requests a short device
+fault description after device loss. The reported heap usage is an allocator estimate on
+systems without driver budget reporting. A failure during a wait may originate from earlier
+GPU work. Include the game mode, game version and actions just before the failure in your report.
+Switch diagnostics off after collecting the logs to reduce overhead.
 
 ## Gamepads
 
