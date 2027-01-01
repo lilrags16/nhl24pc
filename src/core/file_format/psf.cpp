@@ -136,21 +136,31 @@ bool PSF::Open(const std::vector<u8>& psf_buffer) {
 }
 
 bool PSF::Encode(const std::filesystem::path& filepath) const {
-    Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Create);
+    auto staged = filepath;
+    staged += ".tmp";
+    std::error_code ec;
+    std::filesystem::remove(staged, ec);
+    if (ec) {
+        return false;
+    }
+    Common::FS::IOFile file(staged, Common::FS::FileAccessMode::Create);
     if (!file.IsOpen()) {
         return false;
     }
 
-    last_write = std::chrono::system_clock::now();
-
-    const auto psf_buffer = Encode();
-    const size_t written = file.Write(psf_buffer);
-    if (written != psf_buffer.size()) {
-        LOG_ERROR(Core, "Failed to write PSF file. Written {} Expected {}", written,
-                  psf_buffer.size());
-    }
+    const auto buffer = Encode();
+    const bool complete =
+        std::fwrite(buffer.data(), 1, buffer.size(), file.file) == buffer.size() && file.Commit();
     file.Close();
-    return written == psf_buffer.size();
+    if (complete) {
+        std::filesystem::rename(staged, filepath, ec);
+        if (!ec) {
+            last_write = std::chrono::system_clock::now();
+            return true;
+        }
+    }
+    std::filesystem::remove(staged, ec);
+    return false;
 }
 
 std::vector<u8> PSF::Encode() const {

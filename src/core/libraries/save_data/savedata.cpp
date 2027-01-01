@@ -502,7 +502,9 @@ static Error Umount(const OrbisSaveDataMountPoint* mountPoint, bool call_backup 
             const auto& slot_name = instance->GetMountPoint();
             if (slot_name == mount_point_str) {
                 // TODO: check if is busy
-                instance->Umount();
+                if (!instance->Umount()) {
+                    return Error::INTERNAL;
+                }
                 if (call_backup) {
                     Backup::StartThread();
                     if (!Backup::NewRequest(instance->GetUserId(), instance->GetTitleId(),
@@ -1556,7 +1558,12 @@ Error PS4_SYSV_ABI sceSaveDataSetSaveDataMemory2(const OrbisSaveDataMemorySet2* 
     auto param = setParam->param;
     if (param != nullptr) {
         param->ToSFO(SaveMemory::GetParamSFO(slot_id));
-        SaveMemory::SaveSFO(slot_id);
+        try {
+            SaveMemory::SaveSFO(slot_id);
+        } catch (const fs::filesystem_error& e) {
+            LOG_ERROR(Lib_SaveData, "Failed to save memory metadata: {}", e.what());
+            return Error::INTERNAL;
+        }
     }
 
     auto icon = setParam->icon;
@@ -1712,7 +1719,9 @@ Error PS4_SYSV_ABI sceSaveDataTerminate() {
             if (g_fw_ver >= ElfInfo::FW_400) {
                 return Error::BUSY;
             }
-            instance->Umount();
+            if (!instance->Umount()) {
+                return Error::INTERNAL;
+            }
             instance.reset();
         }
     }

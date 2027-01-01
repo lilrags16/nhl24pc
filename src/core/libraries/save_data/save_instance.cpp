@@ -208,21 +208,28 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
     this->read_only = read_only;
 }
 
-void SaveInstance::Umount() {
+bool SaveInstance::Umount() {
     if (!mounted) {
         UNREACHABLE_MSG("Save instance is not mounted");
-        return;
+        return false;
+    }
+    if (!read_only) {
+        const auto lock = Backup::LockForWrite();
+        if (!param_sfo.Encode(param_sfo_path)) {
+            LOG_ERROR(Lib_SaveData, "Failed to write save metadata for {}", dir_name);
+            return false;
+        }
+        std::error_code ec;
+        fs::remove(corrupt_file_path, ec);
+        if (ec) {
+            LOG_ERROR(Lib_SaveData, "Failed to clear save marker: {}", ec.message());
+            return false;
+        }
     }
     mounted = false;
-    const bool ok = param_sfo.Encode(param_sfo_path);
-    if (!ok) {
-        throw fs::filesystem_error("Failed to write param.sfo", param_sfo_path,
-                                   std::make_error_code(std::errc::permission_denied));
-    }
     param_sfo = PSF();
-
-    fs::remove(corrupt_file_path);
     g_mnt->Unmount(mount_point);
+    return true;
 }
 
 void SaveInstance::CreateFiles() {
