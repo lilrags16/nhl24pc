@@ -4,8 +4,10 @@
 #include "save_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -143,14 +145,45 @@ std::filesystem::path GetSavePath(Libraries::UserService::OrbisUserServiceUserId
     return SaveInstance::MakeDirSavePath(user_id, game_serial, dir);
 }
 
+static bool NeedsMemoryRestore(const fs::path& memory, const fs::path& backup, size_t size,
+                               size_t requested) {
+    if ((size && size >= requested) || !fs::is_regular_file(fs::symlink_status(backup))) {
+        return false;
+    }
+    const auto backup_size = fs::file_size(backup);
+    if (!size) {
+        return backup_size > 0;
+    }
+    // Older versions wrote short files on partial updates. Preserve any differing live data.
+    if (backup_size != requested) {
+        return false;
+    }
+    IOFile live{memory, Common::FS::FileAccessMode::Read};
+    IOFile saved{backup, Common::FS::FileAccessMode::Read};
+    if (!live.IsOpen() || !saved.IsOpen()) {
+        return false;
+    }
+    std::array<u8, 4096> a, b;
+    while (size) {
+        const auto count = std::min(size, a.size());
+        if (std::fread(a.data(), 1, count, live.file) != count ||
+            std::fread(b.data(), 1, count, saved.file) != count ||
+            std::memcmp(a.data(), b.data(), count) != 0) {
+            return false;
+        }
+        size -= count;
+    }
+    return true;
+}
+
 size_t SetupSaveMemory(Libraries::UserService::OrbisUserServiceUserId user_id, u32 slot_id,
                        std::string_view game_serial, size_t memory_size) {
     std::lock_guard lck{g_slot_mtx};
 
     const auto save_dir = GetSavePath(user_id, slot_id, game_serial);
 
-    auto& data = g_attached_slots[slot_id];
-    data = SlotData{
+    g_attached_slots.erase(slot_id);
+    SlotData data{
         .user_id = user_id,
         .game_serial = std::string{game_serial},
         .folder_path = save_dir,
@@ -161,26 +194,34 @@ size_t SetupSaveMemory(Libraries::UserService::OrbisUserServiceUserId user_id, u
 
     SaveInstance::SetupDefaultParamSFO(data.sfo, GetSaveDir(slot_id), std::string{game_serial});
 
-    auto param_sfo_path = SaveInstance::GetParamSFOPath(save_dir);
-    if (!fs::exists(param_sfo_path) && !fs::is_directory(Backup::MakeBackupPath(save_dir))) {
-        return 0;
-    }
-
-    if (!data.sfo.Open(param_sfo_path) || data.sfo.GetEntries().empty() ||
-        fs::exists(save_dir / CorruptFileName)) {
-        if (!Backup::Restore(save_dir) || !data.sfo.Open(param_sfo_path)) {
-            g_attached_slots.erase(slot_id);
-            throw fs::filesystem_error("Could not restore save memory", save_dir,
-                                       std::make_error_code(std::errc::io_error));
+    const auto param_sfo_path = SaveInstance::GetParamSFOPath(save_dir);
+    const auto backup = Backup::MakeBackupPath(save_dir);
+    const auto memory = save_dir / FilenameSaveDataMemory;
+    size_t size = fs::exists(memory) ? fs::file_size(memory) : 0;
+    if (!fs::exists(param_sfo_path) && !fs::is_directory(backup)) {
+        if (size) {
+            const auto lock = Backup::LockForWrite();
+            fs::create_directories(param_sfo_path.parent_path());
+            if (!data.sfo.Encode(param_sfo_path)) {
+                throw fs::filesystem_error("Could not rebuild save memory metadata", save_dir,
+                                           std::make_error_code(std::errc::io_error));
+            }
+        }
+    } else {
+        const auto saved = backup / FilenameSaveDataMemory;
+        if (!data.sfo.Open(param_sfo_path) || data.sfo.GetEntries().empty() ||
+            fs::exists(save_dir / CorruptFileName) ||
+            NeedsMemoryRestore(memory, saved, size, memory_size)) {
+            if ((size && (!fs::is_regular_file(saved) || !fs::file_size(saved))) ||
+                !Backup::Restore(save_dir) || !data.sfo.Open(param_sfo_path)) {
+                throw fs::filesystem_error("Could not restore save memory", save_dir,
+                                           std::make_error_code(std::errc::io_error));
+            }
+            size = fs::exists(memory) ? fs::file_size(memory) : 0;
         }
     }
-
-    const auto memory = save_dir / FilenameSaveDataMemory;
-    if (fs::exists(memory)) {
-        return fs::file_size(memory);
-    }
-
-    return 0;
+    g_attached_slots.emplace(slot_id, std::move(data));
+    return size;
 }
 
 void SetIcon(u32 slot_id, void* buf, size_t buf_size) {
