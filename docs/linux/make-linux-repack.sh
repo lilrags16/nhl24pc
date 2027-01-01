@@ -42,6 +42,7 @@ install -m644 "$REPO/release/user/config.json" "$D/user/config.json"
 install -m644 "$REPO/release/user/input_config/default.ini" "$D/input_config/"
 install -m644 "$REPO/release/user/input_config/default.ini" \
     "$REPO/release/user/input_config/global.ini" "$D/user/input_config/"
+install -m644 "$REPO/game_patches/nhl24.xml" "$D/"
 install -m644 "$REPO/game_patches/nhl24.xml" "$D/user/patches/"
 
 # Documentation, license and exact source revision for this binary.

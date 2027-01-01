@@ -292,7 +292,15 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
             MemoryPatcher::g_eboot_address = base_virtual_addr;
             MemoryPatcher::g_eboot_image_size = base_size;
             MemoryPatcher::g_eboot_name = name;
-            MemoryPatcher::OnGameLoaded();
+            std::vector<std::span<u8>> code;
+            for (const auto& phdr : elf_pheader.first(elf_header.e_phnum)) {
+                if (phdr.p_type == PT_LOAD && (phdr.p_flags & PF_EXEC) && phdr.p_filesz &&
+                    phdr.p_filesz <= phdr.p_memsz) {
+                    code.emplace_back(reinterpret_cast<u8*>(base_virtual_addr + phdr.p_vaddr),
+                                      phdr.p_filesz);
+                }
+            }
+            MemoryPatcher::OnGameLoaded(code);
         }
     }
 

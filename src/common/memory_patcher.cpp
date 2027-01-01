@@ -2,18 +2,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <charconv>
 #include <codecvt>
 #include <fstream>
+#include <ranges>
 #include <sstream>
 #include <string>
+#include <cmrc/cmrc.hpp>
 #include <nlohmann/json.hpp>
 #include <pugixml.hpp>
 #include "common/elf_info.h"
+#include "common/key_manager.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/emulator_state.h"
 #include "core/file_format/psf.h"
 #include "memory_patcher.h"
+
+CMRC_DECLARE(res);
 
 namespace MemoryPatcher {
 
@@ -129,7 +135,81 @@ std::string convertValueToHex(const std::string type, const std::string valueStr
 
 void ApplyPendingPatches();
 
-void ApplyPatchesFromXML(std::filesystem::path path) {
+static void PatchUniqueCode(CodeSegments code, pugi::xml_node line, std::string_view name) {
+    const std::string_view ids = line.attribute("TitleIDs").value();
+    if (!ids.empty() && std::ranges::none_of(ids | std::views::split(','), [](const auto id) {
+            return std::ranges::equal(id, g_game_serial);
+        })) {
+        return;
+    }
+    const std::string_view offset_str = line.attribute("Offset").value();
+    size_t offset{};
+    const auto [end, error] =
+        std::from_chars(offset_str.data(), offset_str.data() + offset_str.size(), offset);
+    std::vector<u8> original, value;
+    try {
+        original = KeyManager::HexStringToBytes(line.attribute("Pattern").value());
+        value = KeyManager::HexStringToBytes(line.attribute("Value").value());
+    } catch (const std::runtime_error&) {
+        LOG_ERROR(Loader, "Invalid bytes for code patch {}", name);
+        return;
+    }
+    if (error != std::errc{} || end != offset_str.data() + offset_str.size() || value.empty() ||
+        offset > original.size() || value.size() > original.size() - offset) {
+        LOG_ERROR(Loader, "Invalid range for code patch {}", name);
+        return;
+    }
+
+    auto patched = original;
+    std::ranges::copy(value, patched.begin() + offset);
+    u8* match = nullptr;
+    for (auto segment : code) {
+        for (const auto pattern : {std::span(original), std::span(patched)}) {
+            auto pos = segment.begin();
+            while ((pos = std::search(pos, segment.end(), pattern.begin(), pattern.end())) !=
+                   segment.end()) {
+                if (match) {
+                    LOG_WARNING(Loader, "Skipping ambiguous code patch {}", name);
+                    return;
+                }
+                match = &*pos;
+                ++pos;
+            }
+        }
+    }
+    if (!match) {
+        LOG_WARNING(Loader, "No matching code for patch {}", name);
+        return;
+    }
+    if (std::equal(patched.begin(), patched.end(), match)) {
+        LOG_INFO(Loader, "Code patch already present: {}", name);
+        return;
+    }
+    std::ranges::copy(value, match + offset);
+    LOG_INFO(Loader, "Applied code patch: {}", name);
+}
+
+static pugi::xml_node ReplacementLine(pugi::xml_node bundled, pugi::xml_node entry,
+                                      pugi::xml_node line) {
+    for (auto replacement : bundled.children("CodePatch")) {
+        const auto rule = replacement.child("PatchList").child("Line");
+        if (std::string_view(entry.attribute("Name").value()) ==
+                replacement.attribute("Name").value() &&
+            std::string_view(entry.attribute("AppVer").value()) ==
+                replacement.attribute("AppVer").value() &&
+            std::string_view(entry.attribute("AppElf").value()) ==
+                replacement.attribute("AppElf").value() &&
+            std::string_view(line.attribute("Address").value()) ==
+                rule.attribute("Replaces").value() &&
+            line.attribute("Value").value() ==
+                std::string("0x") + rule.attribute("Value").value()) {
+            return rule;
+        }
+    }
+    return {};
+}
+
+static void ApplyPatchesFromXML(const std::filesystem::path& path, CodeSegments code) {
     pugi::xml_document doc;
     pugi::xml_parse_result result = doc.load_file(path.c_str());
 
@@ -137,11 +217,20 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
     auto app_version = param_sfo->GetString("APP_VER").value_or("Unknown version");
 
     if (result) {
+        // Upgrade only matching stock entries. Keep custom entries and the user's file intact.
+        pugi::xml_document bundled;
+        const auto resources = cmrc::res::get_filesystem();
+        const auto resource = "game_patches/" + Common::FS::PathToUTF8String(path.filename());
+        if (resources.is_file(resource)) {
+            const auto xml = resources.open(resource);
+            bundled.load_buffer(xml.begin(), xml.size());
+        }
         auto patchXML = doc.child("Patch");
         for (pugi::xml_node_iterator it = patchXML.children().begin();
              it != patchXML.children().end(); ++it) {
 
-            if (std::string(it->name()) == "Metadata") {
+            if (std::string_view(it->name()) == "Metadata" ||
+                std::string_view(it->name()) == "CodePatch") {
                 if (std::string(it->attribute("isEnabled").value()) == "true") {
                     std::string currentPatchName = it->attribute("Name").value();
                     std::string metadataAppVer = it->attribute("AppVer").value();
@@ -161,6 +250,17 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
 
                         std::string address = patchLineIt->attribute("Address").value();
                         std::string patchValue = patchLineIt->attribute("Value").value();
+                        if (type == "code") {
+                            PatchUniqueCode(code, *patchLineIt, currentPatchName);
+                            continue;
+                        }
+                        if (type == "byte") {
+                            if (auto replacement =
+                                    ReplacementLine(bundled.child("Patch"), *it, *patchLineIt)) {
+                                PatchUniqueCode(code, replacement, currentPatchName);
+                                continue;
+                            }
+                        }
                         std::string maskOffsetStr = patchLineIt->attribute("Offset").value();
                         std::string targetStr = "";
                         std::string sizeStr = "";
@@ -220,15 +320,15 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
     }
 }
 
-void OnGameLoaded() {
+void OnGameLoaded(CodeSegments code) {
     std::filesystem::path patch_dir = Common::FS::GetUserPath(Common::FS::PathType::PatchesDir);
     if (!patch_file.empty()) {
 
         auto file_path = (patch_dir / patch_file).native();
         if (std::filesystem::exists(patch_file)) {
-            ApplyPatchesFromXML(patch_file);
+            ApplyPatchesFromXML(patch_file, code);
         } else {
-            ApplyPatchesFromXML(file_path);
+            ApplyPatchesFromXML(file_path, code);
         }
     } else if (EmulatorState::GetInstance()->IsAutoPatchesLoadEnabled()) {
         for (auto const& repo : std::filesystem::directory_iterator(patch_dir)) {
@@ -268,7 +368,7 @@ void OnGameLoaded() {
                 }
             }
             if (std::filesystem::exists(game_patch_file)) {
-                ApplyPatchesFromXML(game_patch_file);
+                ApplyPatchesFromXML(game_patch_file, code);
             }
         }
     }

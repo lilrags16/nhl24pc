@@ -132,6 +132,10 @@ def emulator_environment():
 def emulator_launch_args():
     args = [EMU]
     patch = os.path.join(USER, 'patches', 'nhl24.xml')
+    if not os.path.isfile(patch):
+        patch = os.path.join(os.environ.get('NHL24_RESOURCE_ROOT') or ROOT, 'nhl24.xml')
+    if not os.path.isfile(patch):
+        patch = os.path.join(REPO_ROOT, 'game_patches', 'nhl24.xml')
     if os.path.isfile(patch):
         args.extend(['--patch', patch])
     args.append(eboot_path())
@@ -154,9 +158,6 @@ DRS_PATCHES = [
     ('000088886d010000', '0fb68b6e010000', '31c90f1f440000', '88886e0100000fb6'),
     ('0080b86e01000000', '0f85????????',   '660f1f440000',   '31c048b905000000'),
 ]
-# Freeze before the first puck drop: cmp qword ptr [rdi+8],0 ; je -> jmp
-FREEZE_ORIG = '48837f08007448'
-FREEZE_NEW = '48837f0800eb48'
 # Language table: "eng\0eng_us\0fre\0" / "ger\0ger_de\0swe\0"
 LOC_ENG_SIG = '656e6700 ???????????? 0066726500'
 LOC_GER_SIG = '67657200 ???????????? 0073776500'
@@ -336,18 +337,6 @@ def disable_drs(eb):
         nb = bytes.fromhex(p[2])
         if read_at(eb, off, len(nb)) != nb:
             write_at(eb, off, nb)
-
-
-def freeze_fix(eb):
-    with open(eb, 'rb') as f:
-        data = f.read()
-    hits, done = find_sig(data, FREEZE_ORIG), find_sig(data, FREEZE_NEW)
-    if not hits and done:
-        return 'already'
-    if len(hits) != 1:
-        raise RuntimeError('код зависания не распознан (%d совпадений)' % len(hits))
-    write_at(eb, hits[0] + 5, b'\xeb')
-    return 'patched'
 
 
 def loc_offsets(eb):
@@ -759,22 +748,17 @@ def patch_game(eb, res):
     if not os.path.isfile(eb + '.orig'):
         shutil.copy2(eb, eb + '.orig')
         say('Резервная копия: %s.orig' % display_path)
-    for name, fn in (('Зависание перед первым вбрасыванием', lambda: freeze_fix(eb)),
-                     ('Динамическое разрешение выключено', lambda: disable_drs(eb))):
-        try:
-            r = fn()
-            say('%s: %s' % (name, 'уже исправлено' if r == 'already' else 'ok'), 'ok')
-        except Exception as e:
-            say('%s: НЕ применено - %s' % (name, e), 'warn')
+    try:
+        disable_drs(eb)
+        say('Динамическое разрешение выключено', 'ok')
+    except Exception as e:
+        say('Динамическое разрешение НЕ изменено - %s' % e, 'warn')
     if res:
         try:
             set_render_res(eb, res)
             say('Разрешение рендера: %sp' % res, 'ok')
         except Exception as e:
             say('Разрешение НЕ изменено - %s' % e, 'warn')
-    mark = os.path.join(USER, 'freezefix_%d.ok' % os.path.getsize(eb))
-    with open(mark, 'w') as f:
-        f.write('ok')
 
 
 def desktop_dir():
@@ -1170,14 +1154,6 @@ def prepare_launch(s):
         set_russian_text(eb, has_update and bool(s['ru_text']))
     except Exception as e:
         say('Русский текст не применён: %s' % e, 'warn')
-    mark = os.path.join(USER, 'freezefix_%d.ok' % os.path.getsize(eb))
-    if not os.path.isfile(mark):
-        try:
-            freeze_fix(eb)
-            with open(mark, 'w') as f:
-                f.write('ok')
-        except Exception as e:
-            say('Фикс зависания не применён: %s' % e, 'warn')
 
     sw, sh = screen_size()
     rw, rh = RES_MODES[res]

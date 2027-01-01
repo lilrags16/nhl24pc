@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,8 @@ struct patchInfo {
 
 std::string convertValueToHex(const std::string type, const std::string valueStr);
 
-void OnGameLoaded();
+using CodeSegments = std::span<const std::span<uint8_t>>;
+void OnGameLoaded(CodeSegments code);
 void AddPatchToQueue(const patchInfo& patchToAdd);
 
 void PatchMemory(const patchInfo& patch);

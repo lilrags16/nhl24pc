@@ -1495,6 +1495,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
 cmrc_add_resource_library(embedded-resources
         ALIAS res::embedded
         NAMESPACE res
+        game_patches/nhl24.xml
         src/resources/nhl24.png
         src/resources/big_picture/controller.png
         src/resources/big_picture/experimental.png
