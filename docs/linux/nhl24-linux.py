@@ -16,7 +16,8 @@
 # Game patches are found by byte signatures, checked before writing, and work on
 # CUSA37934 (EU) and CUSA37933 (US), versions 1.00 and 1.60.
 
-import json, os, re, shutil, struct, subprocess, sys, time
+import fcntl, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
+from contextlib import contextmanager
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 REPO_ROOT = os.path.realpath(os.path.join(ROOT, '..', '..'))
@@ -176,8 +177,13 @@ def say(msg, color=''):
         print(msg)
 
 
+def localized(en, ru):
+    lang = load_settings()['lang'] or os.environ.get('LANG', '')
+    return ru if str(lang).startswith('ru') else en
+
+
 def fail(msg):
-    say('ОШИБКА: ' + msg, 'err')
+    say(localized('ERROR: ', 'ОШИБКА: ') + msg, 'err')
     sys.exit(1)
 
 
@@ -391,31 +397,6 @@ def sfo_file(path):
         return {}
 
 
-def pkg_info(path):
-    # PKG header and entry table are big-endian; param.sfo (entry id 0x1000) is not encrypted
-    try:
-        with open(path, 'rb') as f:
-            h = f.read(0x20)
-            if len(h) < 0x20 or struct.unpack_from('>I', h, 0)[0] != 0x7F434E54:
-                return {}
-            count, table = struct.unpack_from('>I', h, 0x10)[0], struct.unpack_from('>I', h, 0x18)[0]
-            if not 0 < count <= 100000:
-                return {}
-            f.seek(table)
-            t = f.read(count * 32)
-            for i in range(count):
-                if struct.unpack_from('>I', t, i * 32)[0] != 0x1000:
-                    continue
-                off, size = struct.unpack_from('>II', t, i * 32 + 16)
-                if not 0 < size <= 1 << 20:
-                    return {}
-                f.seek(off)
-                return sfo_from_bytes(f.read(size))
-    except Exception:
-        pass
-    return {}
-
-
 # ---------------- emulator config / settings ----------------
 
 def set_config(values):
@@ -542,87 +523,194 @@ def need_emu():
         fail('emulator not found; checked: %s' % ', '.join(EMU_CANDIDATES))
 
 
-def extract(pkg, target_dir):
-    need_emu()
-    size = os.path.getsize(pkg)
-    free = shutil.disk_usage(DATA_ROOT).free
-    if free < size + (5 << 30):
-        fail('мало места: свободно %.0f ГБ, нужно около %.0f ГБ' % (free / 2**30, (size + (5 << 30)) / 2**30))
-    if os.path.exists(target_dir):
-        say('Удаляю прежнюю папку %s...' % os.path.basename(target_dir))
-        shutil.rmtree(target_dir)
-    say('Распаковка %s (%.1f ГБ)...' % (os.path.basename(pkg), size / 2**30))
-    os.makedirs(os.path.join(USER, 'log'), exist_ok=True)
-    log = open(os.path.join(USER, 'log', 'extract.log'), 'w')
-    p = subprocess.Popen([EMU, '--extract-pkg', pkg, '--extract-to', GAME], cwd=DATA_ROOT,
-                         env=emulator_environment(), stdout=subprocess.PIPE, stderr=log,
-                         text=True, bufsize=1)
-    last_err = ''
+def finish_install(lock, commit=False):
+    lock.seek(0)
+    name = lock.read()
+    if not name:
+        return
+    stage = os.path.join(DATA_ROOT, name)
+    if not re.fullmatch(r'\.nhl24-install-[a-z0-9_]+', name) or os.path.islink(stage):
+        raise RuntimeError('Invalid installer journal: %s' % lock.name)
+    if not commit:
+        for target in (GAME, UPDATE):
+            new = os.path.join(stage, os.path.basename(target))
+            old = new + '.previous'
+            if os.path.exists(old) or os.path.exists(new + '.added'):
+                if os.path.lexists(target) and not os.path.exists(new):
+                    os.rename(target, new)
+                if os.path.exists(old):
+                    os.rename(old, target)
+    lock.truncate(0)
     try:
-        for line in p.stdout:
+        shutil.rmtree(stage)
+    except OSError as e:
+        say(str(e), 'warn')
+
+
+@contextmanager
+def game_lock():
+    os.makedirs(DATA_ROOT, exist_ok=True)
+    with open(os.path.join(DATA_ROOT, '.nhl24.lock'), 'a+', encoding='ascii') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(localized('The game or installer is already running.',
+                                         'Игра или установщик уже запущены.')) from None
+        if game_running():
+            raise RuntimeError(localized('Close the game first.', 'Сначала закройте игру.'))
+        # After a killed installer the lock still records the uncommitted staging directory.
+        finish_install(lock)
+        try:
+            yield lock
+        finally:
+            finish_install(lock)
+
+
+def pkg_info(pkg):
+    if not os.path.isfile(pkg):
+        raise RuntimeError(localized('Package not found: ', 'Файл PKG не найден: ') + pkg)
+    result = subprocess.run([EMU, '--extract-pkg', pkg, '--pkg-info'], cwd=DATA_ROOT,
+                            env=emulator_environment(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding='utf-8', errors='replace')
+    match = re.search(r'^pkg: content_id=\S* title_id=(\S+) category=(\S+) kind=(\S+) app_ver=(\S+) ',
+                      result.stdout, re.M)
+    if result.returncode or not match:
+        detail = next((line for line in result.stdout.splitlines() if line.startswith('error:')), '')
+        raise RuntimeError(localized('Cannot read PKG: ', 'Не удалось прочитать PKG: ') + (detail or pkg))
+    title, category, kind, version = match.groups()
+    if (title not in KNOWN_TITLES or (category, kind) not in (('gd', 'base'), ('gp', 'patch'))
+            or not re.fullmatch(r'\d{1,2}\.\d{2}', version)):
+        raise RuntimeError(localized('Unsupported package: ', 'Неподдерживаемый PKG: ') + title)
+    if category == 'gp' and version != '01.60':
+        say(localized('Only update 01.60 has been tested.', 'Проверено только обновление 01.60.'), 'warn')
+    say('PKG: %s %s %s' % (title, kind, version))
+    return {'TITLE_ID': title, 'CATEGORY': category, 'APP_VER': version}
+
+
+def check_target(target, paths):
+    if not os.path.lexists(target):
+        return
+    if (os.path.islink(target) or not os.path.isdir(target) or os.path.ismount(target)
+            or (os.listdir(target) and not os.path.isfile(os.path.join(target, 'eboot.bin')))
+            or sfo_file(os.path.join(target, 'sce_sys', 'param.sfo')).get('TITLE_ID') not in (*KNOWN_TITLES, None)):
+        raise RuntimeError(localized('Cannot replace this directory. Check its contents first: ',
+                                     'Проверьте содержимое папки перед заменой: ') + target)
+    if any(path.startswith(target + os.sep) or os.path.realpath(path).startswith(target + os.sep)
+           for path in paths):
+        raise RuntimeError(localized('Move the PKG outside this directory before installing: ',
+                                     'Перед установкой переместите PKG из папки: ') + target)
+
+
+def check_install(paths, packages, update_only):
+    categories = [info['CATEGORY'] for info in packages]
+    if (update_only and categories != ['gp']) or (len(packages) == 2 and categories != ['gd', 'gp']):
+        raise RuntimeError(localized('Expected an update PKG.', 'Требуется PKG обновления.'))
+    titles = {info['TITLE_ID'] for info in packages}
+    for category, target in (('gd', GAME), ('gp', UPDATE)):
+        if category in categories:
+            check_target(target, paths)
+            continue
+        if category == 'gp' and (not os.path.exists(target) or not os.listdir(target)):
+            continue
+        if category == 'gd' and not os.path.isfile(os.path.join(target, 'eboot.bin')):
+            raise RuntimeError(localized('Install the base game first.', 'Сначала установите базовую игру.'))
+        titles.add(sfo_file(os.path.join(target, 'sce_sys', 'param.sfo')).get('TITLE_ID'))
+    if len(titles) != 1:
+        raise RuntimeError(localized('Base and update must have matching title IDs.',
+                                     'Коды региона игры и обновления должны совпадать.'))
+
+
+def extract(pkg, stage, info, lock, log):
+    game = os.path.join(stage, 'game')
+    target = game + '-UPDATE' if info['CATEGORY'] == 'gp' else game
+    say(localized('Extracting ', 'Распаковка ') + os.path.basename(pkg))
+    proc = subprocess.Popen([EMU, '--extract-pkg', pkg, '--extract-to', game], cwd=DATA_ROOT,
+                            env=emulator_environment(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding='utf-8', errors='replace', pass_fds=(lock.fileno(),))
+    error = ''
+    percent = None
+    complete = False
+    try:
+        for line in proc.stdout:
             log.write(line)
             parts = line.split()
-            if parts[:1] == ['progress'] and len(parts) >= 5:
+            if parts[:1] == ['progress'] and len(parts) >= 5 and all(n.isdecimal() for n in parts[3:5]):
                 done, total = int(parts[3]), max(1, int(parts[4]))
-                print('\r  %5.1f / %.1f ГБ  (%d%%)' % (done / 2**30, total / 2**30, 100 * done // total),
-                      end='', flush=True)
-            elif line.startswith('error'):
-                last_err = line.strip()
-        p.wait()
-    except KeyboardInterrupt:
-        p.kill()
-        p.wait()
-        print()
-        say('Отменено, удаляю недораспакованное...', 'warn')
-        shutil.rmtree(target_dir, ignore_errors=True)
-        sys.exit(2)
+                current = 100 * done // total
+                if current != percent:
+                    percent = current
+                    print('\r  %5.1f / %.1f GiB  (%d%%)' % (done / 2**30, total / 2**30, current),
+                          end='', flush=True)
+            elif line.startswith('error:'):
+                error = line.strip()
+            elif line.strip() == 'done':
+                complete = True
+        proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
     finally:
-        log.close()
+        proc.stdout.close()
     print()
-    if not os.path.isfile(os.path.join(target_dir, 'eboot.bin')):
-        shutil.rmtree(target_dir, ignore_errors=True)
-        fail('не распаковалось (код %s): %s\nПодробности: user/log/extract.log' % (p.returncode, last_err))
-    say('Распаковано.', 'ok')
+    eb = os.path.join(target, 'eboot.bin')
+    sfo = sfo_file(os.path.join(target, 'sce_sys', 'param.sfo'))
+    if (proc.returncode or error or not complete or not os.path.isfile(eb) or not os.path.getsize(eb)
+            or any(sfo.get(k) != v for k, v in info.items())):
+        raise RuntimeError(error or localized('Incomplete extraction. See ', 'Распаковка не завершена. См. ') + log.name)
+    return target
 
 
-def install_base(pkg):
-    info = pkg_info(pkg)
-    if info.get('CATEGORY') == 'gp':
-        say('Это PKG обновления, ставлю как обновление.', 'warn')
-        return install_update(pkg)
-    if info:
-        say('PKG: %s [%s] версия %s' % (info.get('TITLE'), info.get('TITLE_ID'), info.get('APP_VER')))
-        if info.get('TITLE_ID') not in KNOWN_TITLES:
-            say('ВНИМАНИЕ: проверено на CUSA37934 и CUSA37933, другие версии могут не работать.', 'warn')
-    extract(pkg, GAME)
-
-
-def install_update(pkg):
-    if not os.path.isfile(os.path.join(GAME, 'eboot.bin')):
-        fail('сначала установите базовую игру 1.00')
-    info = pkg_info(pkg)
-    if info and info.get('CATEGORY') != 'gp':
-        fail('это не PKG обновления, а базовая игра')
-    base = sfo_file(os.path.join(GAME, 'sce_sys', 'param.sfo'))
-    if info.get('TITLE_ID') and base.get('TITLE_ID') and info['TITLE_ID'] != base['TITLE_ID']:
-        fail('обновление для %s, а игра %s - регион должен совпадать' % (info['TITLE_ID'], base['TITLE_ID']))
-    if info:
-        say('Обновление: %s [%s] версия %s' % (info.get('TITLE'), info.get('TITLE_ID'), info.get('APP_VER')))
-        if info.get('APP_VER') != '01.60':
-            say('ВНИМАНИЕ: проверено только с версией 01.60.', 'warn')
-    extract(pkg, UPDATE)
+def install_packages(args, update_only=False):
+    need_emu()
+    paths = [os.path.abspath(pkg) for pkg in args]
+    with game_lock() as lock:
+        packages = [pkg_info(pkg) for pkg in paths]
+        check_install(paths, packages, update_only)
+        required = sum(os.path.getsize(pkg) for pkg in paths) + (5 << 30)
+        free = shutil.disk_usage(DATA_ROOT).free
+        if free < required:
+            raise RuntimeError(localized('Insufficient space: %.1f GiB free, need about %.1f GiB.',
+                                         'Мало места: свободно %.1f ГБ, нужно около %.1f ГБ.') %
+                               (free / 2**30, required / 2**30))
+        os.makedirs(os.path.join(USER, 'log'), exist_ok=True)
+        stage = tempfile.mkdtemp(prefix='.nhl24-install-', dir=DATA_ROOT)
+        lock.write(os.path.basename(stage))
+        lock.flush()
+        with open(os.path.join(USER, 'log', 'extract.log'), 'w', encoding='utf-8') as log:
+            staged = [extract(pkg, stage, info, lock, log) for pkg, info in zip(paths, packages)]
+        base = packages[0]['CATEGORY'] == 'gd'
+        first_install = base and not os.path.isfile(os.path.join(GAME, 'eboot.bin'))
+        res = best_resolution() if first_install else load_settings()['resolution']
+        patch_game(os.path.join(staged[-1], 'eboot.bin'), res)
+        if first_install:
+            configure_install(res)
+        if base:
+            write_desktop_entries()
+        # Once replacement starts, cancellation can no longer discard just the staged files.
+        if __name__ == '__main__':
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for new in staged:
+            target = os.path.join(DATA_ROOT, os.path.basename(new))
+            if os.path.exists(target):
+                os.rename(target, new + '.previous')
+            else:
+                open(new + '.added', 'x').close()
+            os.rename(new, target)
+        finish_install(lock, commit=True)
 
 
 # ---------------- install steps ----------------
 
-def patch_game(res=None):
-    eb = eboot_path()
+def patch_game(eb, res):
     if not os.path.isfile(eb):
         fail('нет game/eboot.bin')
-    say('\n== Патчи игры (%s) ==' % os.path.relpath(eb, DATA_ROOT), 'head')
+    display_path = os.path.join(os.path.basename(os.path.dirname(eb)), 'eboot.bin')
+    say('\n== Патчи игры (%s) ==' % display_path, 'head')
     if not os.path.isfile(eb + '.orig'):
         shutil.copy2(eb, eb + '.orig')
-        say('Резервная копия: %s.orig' % os.path.relpath(eb, DATA_ROOT))
+        say('Резервная копия: %s.orig' % display_path)
     for name, fn in (('Зависание перед первым вбрасыванием', lambda: freeze_fix(eb)),
                      ('Динамическое разрешение выключено', lambda: disable_drs(eb))):
         try:
@@ -742,17 +830,7 @@ def cmd_desktop(args):
     write_desktop_entries(on_desktop='--no-desktop' not in args, remove_wine='--remove-wine' in args)
 
 
-def cmd_install(args):
-    if not args:
-        fail('укажите PKG: install BASE.pkg [UPDATE.pkg]')
-    need_emu()
-    say('== NHL 24 PC - установка для Linux ==', 'head')
-    install_base(args[0])
-    if len(args) > 1:
-        install_update(args[1])
-    res = best_resolution()
-    patch_game(res)
-
+def configure_install(res):
     say('\n== Настройки эмулятора ==', 'head')
     cores = physical_cores()
     fps = 60 if not cores else 120 if cores >= 8 else 90 if cores >= 6 else 60
@@ -764,20 +842,25 @@ def cmd_install(args):
     s = load_settings()
     s.update({'resolution': res, 'fps': fps})
     save_settings(s)
-    write_desktop_entries()
-    say('\nГОТОВО. Запуск: «NHL 24» в меню или ./nhl24-linux.py play', 'ok')
-    say('Первый запуск: 5-15 минут чёрного экрана, пока компилируются шейдеры.', 'warn')
+
+
+def cmd_install(args):
+    if len(args) not in (1, 2):
+        fail('install BASE.pkg [UPDATE.pkg]')
+    install_packages(args)
+    say(localized('Installed. Start the game with ./nhl24-linux.py play',
+                  'ГОТОВО. Запуск: «NHL 24» в меню или ./nhl24-linux.py play'), 'ok')
 
 
 def cmd_update(args):
-    if not args:
-        fail('укажите PKG обновления')
-    install_update(args[0])
-    patch_game(load_settings()['resolution'])
+    if len(args) != 1:
+        fail('update UPDATE.pkg')
+    install_packages(args, update_only=True)
 
 
 def cmd_remove_update(_):
     if os.path.isdir(UPDATE):
+        check_target(UPDATE, [])
         shutil.rmtree(UPDATE)
         say('Обновление удалено, игра снова версии 1.00.', 'ok')
     else:
@@ -904,11 +987,6 @@ def apply_pad_mode(env, mode):
 BT_ADDRESS = r'(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}'
 
 
-def pad_text(en, ru):
-    lang = load_settings()['lang'] or os.environ.get('LANG', '')
-    return ru if str(lang).startswith('ru') else en
-
-
 def bluetoothctl(*args, timeout=5):
     env = dict(os.environ, LC_ALL='C')
     if env.get('APPIMAGE') or env.get('APPDIR'):
@@ -917,16 +995,16 @@ def bluetoothctl(*args, timeout=5):
         result = subprocess.run(['bluetoothctl', *args], capture_output=True, encoding='utf-8',
                                 errors='replace', env=env, timeout=timeout)
     except FileNotFoundError:
-        raise RuntimeError(pad_text('Install BlueZ to use bluetoothctl.',
+        raise RuntimeError(localized('Install BlueZ to use bluetoothctl.',
                                     'Установите BlueZ для работы с bluetoothctl.')) from None
     except subprocess.TimeoutExpired:
-        raise RuntimeError(pad_text('Bluetooth timed out. Check the Bluetooth service.',
+        raise RuntimeError(localized('Bluetooth timed out. Check the Bluetooth service.',
                                     'Время ожидания истекло. Проверьте службу Bluetooth.')) from None
     except OSError as e:
         raise RuntimeError('bluetoothctl: %s' % e) from e
     out = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', result.stdout).strip()
     if 'No default controller available' in out.splitlines() or 'No default controller available' in result.stderr:
-        raise RuntimeError(pad_text('No Bluetooth adapter available. Check system settings.',
+        raise RuntimeError(localized('No Bluetooth adapter available. Check system settings.',
                                     'Нет доступного адаптера Bluetooth. Проверьте настройки системы.'))
     if result.returncode:
         detail = result.stderr.strip() or out or str(result.returncode)
@@ -972,11 +1050,11 @@ def bt_controllers():
 
 def connect_bt_controller(mac):
     if not re.fullmatch(BT_ADDRESS, mac):
-        raise RuntimeError(pad_text('Invalid Bluetooth address.', 'Неверный адрес Bluetooth.'))
+        raise RuntimeError(localized('Invalid Bluetooth address.', 'Неверный адрес Bluetooth.'))
     connected = bt_pad_state(mac)
     for attempt in range(3):
         if connected is None:
-            raise RuntimeError(pad_text('This device is not a paired gamepad.',
+            raise RuntimeError(localized('This device is not a paired gamepad.',
                                         'Устройство не является сопряжённым геймпадом.'))
         if connected:
             return True
@@ -990,7 +1068,7 @@ def connect_bt_controller(mac):
         connected = bt_pad_state(mac)
     if connected:
         return True
-    message = pad_text('Could not connect. Turn on the gamepad and try again.',
+    message = localized('Could not connect. Turn on the gamepad and try again.',
                        'Не удалось подключиться. Включите геймпад и повторите попытку.')
     raise RuntimeError(message + ('\n' + detail if detail else ''))
 
@@ -1010,17 +1088,17 @@ def cmd_gamepad(args):
             raise RuntimeError('gamepad [MAC | --status]')
         mac = args[0].upper()
         connect_bt_controller(mac)
-        say('%s: %s' % (mac, pad_text('connected', 'подключён')), 'ok')
+        say('%s: %s' % (mac, localized('connected', 'подключён')), 'ok')
         return
     pads = bt_controllers()
     if not pads:
-        say(pad_text('No paired gamepads. Pair one in system Bluetooth settings first.',
+        say(localized('No paired gamepads. Pair one in system Bluetooth settings first.',
                      'Нет сопряжённых геймпадов. Сначала выполните сопряжение в настройках Bluetooth.'))
         return
     for mac, name, connected in pads:
-        status = pad_text('connected', 'подключён') if connected else pad_text('offline', 'отключён')
+        status = localized('connected', 'подключён') if connected else localized('offline', 'отключён')
         say('%s  %s  (%s)' % (mac, name, status))
-    say(pad_text('Connect one with: gamepad MAC', 'Для подключения: gamepad MAC'))
+    say(localized('Connect one with: gamepad MAC', 'Для подключения: gamepad MAC'))
 
 
 def prepare_launch(s):
@@ -1082,17 +1160,19 @@ def prepare_launch(s):
 
 def cmd_play(_):
     need_emu()
-    s = load_settings()
-    if not os.path.isfile(eboot_path()):
-        fail('игра не установлена: ./nhl24-linux.py install BASE.pkg [UPDATE.pkg]')
-    env = prepare_launch(s)
-    os.makedirs(os.path.join(USER, 'log'), exist_ok=True)
-    log = open(os.path.join(USER, 'log', 'linux_run.log'), 'w')
-    say('Запуск NHL 24... (лог: user/log/linux_run.log)', 'ok')
-    os.chdir(DATA_ROOT)
-    os.dup2(log.fileno(), 1)
-    os.dup2(log.fileno(), 2)
-    os.execve(EMU, emulator_launch_args(), env)
+    with game_lock() as lock:
+        s = load_settings()
+        if not os.path.isfile(eboot_path()):
+            fail('игра не установлена: ./nhl24-linux.py install BASE.pkg [UPDATE.pkg]')
+        env = prepare_launch(s)
+        os.makedirs(os.path.join(USER, 'log'), exist_ok=True)
+        log = open(os.path.join(USER, 'log', 'linux_run.log'), 'w')
+        say('Запуск NHL 24... (лог: user/log/linux_run.log)', 'ok')
+        os.chdir(DATA_ROOT)
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        os.set_inheritable(lock.fileno(), True)
+        os.execve(EMU, emulator_launch_args(), env)
 
 
 # ---------------- national teams mod (port of mods.ps1) ----------------
@@ -1212,8 +1292,6 @@ def cmd_mod(args):
         action = {'1': 'install', '2': 'remove'}.get(a)
         if not action:
             return
-    if game_running():
-        fail('сначала закройте игру')
 
     def write_toc():
         with open(toc_path, 'wb') as f:
@@ -1335,8 +1413,18 @@ if __name__ == '__main__':
               '         mod [install|remove|status] | desktop [--remove-wine] [--no-desktop] | gamepad [MAC | --status]')
         sys.exit(0 if len(sys.argv) < 2 else 1)
     try:
-        COMMANDS[sys.argv[1]](sys.argv[2:])
-    except RuntimeError as e:
+        cmd, args = sys.argv[1], sys.argv[2:]
+        if cmd in ('install', 'update'):
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
+        if cmd == 'remove-update' or (cmd == 'mod' and args != ['status']):
+            with game_lock():
+                COMMANDS[cmd](args)
+        else:
+            COMMANDS[cmd](args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, OSError) as e:
         if sys.argv[1] == 'gamepad':
             sys.exit(str(e))
         fail(str(e))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # NHL 24 PC - native Linux launcher. Uses nhl24-linux.py for package installation,
 # game patches, emulator configuration and launching. Python 3.8+ with Tk 8.6.
-import importlib.util, math, os, queue, re, shutil, subprocess, sys, threading, time, zipfile
+import importlib.util, math, os, queue, re, shutil, signal, subprocess, sys, threading, time, zipfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 _spec = importlib.util.spec_from_file_location('nhlcore', os.path.join(HERE, 'nhl24-linux.py'))
@@ -64,6 +64,7 @@ T = {
            'Try Compatibility for an unresponsive DualShock 4 clone. Gyro and light bar control may be unavailable.',
     diag='Diagnostics (detailed log)', diagTip='Only when something is wrong: writes a detailed log for the crash report. Costs some FPS.',
     play='PLAY', install='Install PKG', installing='Installing…', installTitle='Install NHL 24 package',
+    installCancelled='Installation cancelled.',
     installDone='Package installed successfully.', installFail='Package installation failed:\n{0}',
     guide='Guide', logs='Crash log', weak='Weak PC preset',
     kbd='Keyboard', kbdTitle='Keyboard controls',
@@ -85,7 +86,7 @@ T = {
     edition='NHL24 PC  ·  v{0}  ·  LINUX',
     msgNotInstalled='The game is not installed. Click Install PKG and select your base-game package.',
     msgNoEmu='The native Linux emulator was not found. Build it first or use the Linux package.',
-    msgRunning='The game is already running.', msgFail='Could not start the game: ',
+    msgFail='Could not start the game: ',
     tStart='Starting NHL 24...', tCompile='Compiling new shaders: {0}  (cache {1})    {2}:{3:02d}',
     tLoad='Loading...  shader cache: {0} ready    {1}:{2:02d}',
     tFirst='First start: 5-15 min of black screen is normal. Do not close the game.',
@@ -124,6 +125,7 @@ T = {
            'Для копий DualShock 4 попробуйте режим совместимости. Гироскоп и подсветка могут быть недоступны.',
     diag='Диагностика (подробный лог)', diagTip='Только если что-то не так: пишет подробный лог для отчёта о вылете. Немного ест FPS.',
     play='ИГРАТЬ', install='Установить PKG', installing='Установка…', installTitle='Установка PKG NHL 24',
+    installCancelled='Установка отменена.',
     installDone='PKG успешно установлен.', installFail='Ошибка установки PKG:\n{0}',
     guide='Гайд', logs='Отчёт', weak='Пресет «Слабый ПК»',
     kbd='Клавиатура', kbdTitle='Управление с клавиатуры',
@@ -146,7 +148,7 @@ T = {
     edition='NHL24 PC  ·  v{0}  ·  LINUX',
     msgNotInstalled='Игра не установлена. Нажми «Установить PKG» и выбери PKG базовой игры.',
     msgNoEmu='Нативный Linux-эмулятор не найден. Сначала собери его или используй Linux-пакет.',
-    msgRunning='Игра уже запущена.', msgFail='Не удалось запустить игру: ',
+    msgFail='Не удалось запустить игру: ',
     tStart='Запуск NHL 24...', tCompile='Сборка новых шейдеров: {0}  (в кэше {1})    {2}:{3:02d}',
     tLoad='Загрузка...  шейдеров в кэше: {0}    {1}:{2:02d}',
     tFirst='Первый запуск: 5-15 минут чёрного экрана - это нормально. Не закрывай игру.',
@@ -401,12 +403,14 @@ class Button(Widget):
         a, b = (self.hover1, self.hover2) if self.hover else (self.fill, self.fill2)
         if self.down:
             a, b = mix(a, BLACK, 0.18), mix(b, BLACK, 0.18)
+        if not self.enabled:
+            a = b = FIELD
         brd = None if self.border is None else (mix(self.border, WHITE, 0.15) if self.hover else self.border)
         rounded(cv, self.x, self.y, self.w, self.h, self.r, a, self.back, self.tag, fill2=b if b != a else None, border=brd)
         if self.shine:
             hl = mix(a, WHITE, 70 / 255)
             cv.create_line(self.x + self.r, self.y + 1.5, self.x + self.w - self.r, self.y + 1.5, fill=hx(hl), tags=self.tag)
-        tc = self.color if self.enabled else (110, 118, 134)
+        tc = self.color if self.enabled else MUTED
         cv.create_text(self.x + self.w / 2, self.y + self.h / 2, text=self.text, font=self.font, fill=hx(tc), tags=self.tag)
 
     def click(self, ev):
@@ -682,7 +686,7 @@ class App:
         self.eboot = core.eboot_path()
         self.sfo = core.sfo_file(os.path.join(os.path.dirname(self.eboot), 'sce_sys', 'param.sfo'))
         self.has_update = os.path.isfile(os.path.join(core.UPDATE, 'eboot.bin')) or self.sfo.get('APP_VER') == '01.60'
-        self.proc = None
+        self.proc = self.installer = None
         icon = next((p for p in (os.path.join(core.UPDATE, 'sce_sys', 'icon0.png'),
                                  os.path.join(core.GAME, 'sce_sys', 'icon0.png')) if os.path.isfile(p)), None)
         if icon:
@@ -881,7 +885,7 @@ class App:
         self.apply_language()
 
         self.root.bind('<Return>', lambda e: self.on_play())
-        self.root.protocol('WM_DELETE_WINDOW', self.root.destroy)
+        self.root.protocol('WM_DELETE_WINDOW', self.on_close)
         center_on(self.root, None, W, H)
         self.root.deiconify()
 
@@ -906,6 +910,9 @@ class App:
                 (self.btn_logs, 'logs'), (self.btn_weak, 'weak')]
         for w, k in sets:
             w.text = L(k)
+        if self.installer:
+            self.btn_play.text = L('installing') + self.progress
+            self.btn_install.text = L('cancel')
         self.lbl_edition.text = L('edition').format(core.PORT_VERSION)
         self.cb_res.items, self.cb_win.items, self.cb_hdr.items = L('res'), L('modes'), L('hdrs')
         self.cb_fps.items = L('fps')
@@ -924,6 +931,7 @@ class App:
         if not os.path.isfile(self.eboot):
             self.lbl_game.text, self.lbl_game.color = L('notInstalled'), WARN
         elif self.sfo:
+            self.lbl_game.color = TEXT
             self.lbl_game.text = L('gameLine').format(self.sfo.get('TITLE_ID'), self.sfo.get('APP_VER'))
         for b, active in ((self.lnk_en, self.set['lang'] == 'en'), (self.lnk_ru, self.set['lang'] == 'ru')):
             if active:
@@ -998,8 +1006,24 @@ class App:
         self.chk_stable.set(True)
         self.msg(self.L('weakDone'))
 
+    def on_close(self):
+        if self.installer:
+            self.close_after_install = True
+            self.cancel_install()
+        else:
+            self.root.destroy()
+
+    def cancel_install(self):
+        if self.btn_install.enabled:
+            self.btn_install.enabled = False
+            self.btn_install.redraw()
+            self.installer.send_signal(signal.SIGINT)
+
     def on_install(self):
-        if not self.btn_install.enabled:
+        if self.installer:
+            self.cancel_install()
+            return
+        if self.proc:
             return
         core.refresh_runtime_paths()
         if not os.access(core.EMU, os.X_OK):
@@ -1009,38 +1033,61 @@ class App:
                                          filetypes=[('PS4 package', '*.pkg'), ('All files', '*')])
         if not pkg:
             return
-        self.btn_install.enabled = False
-        self.btn_install.text = self.L('installing')
-        self.btn_install.redraw()
-        os.makedirs(os.path.join(core.USER, 'log'), exist_ok=True)
-        log_path = os.path.join(core.USER, 'log', 'install-gui.log')
+        try:
+            os.makedirs(os.path.join(core.USER, 'log'), exist_ok=True)
+            cmd = [sys.executable, '-u', os.path.join(SCRIPT_ROOT, 'nhl24-linux.py'), 'install', pkg]
+            self.installer = subprocess.Popen(cmd, cwd=core.DATA_ROOT, stdout=subprocess.PIPE,
+                                              stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            self.msg(self.L('installFail').format(e))
+            return
+        os.set_blocking(self.installer.stdout.fileno(), False)
+        self.close_after_install = False
+        self.progress = ''
+        self.install_output = b''
+        self.btn_play.enabled = False
+        self.apply_language()
+        self.poll_install()
 
-        def install():
-            with open(log_path, 'w', encoding='utf-8') as log:
-                result = subprocess.run([sys.executable, os.path.join(SCRIPT_ROOT, 'nhl24-linux.py'),
-                                         'install', pkg], cwd=core.DATA_ROOT, stdout=log,
-                                        stderr=subprocess.STDOUT)
-            self.root.after(0, lambda: finished(result.returncode))
+    def poll_install(self):
+        code = self.installer.poll()
+        self.install_output += self.installer.stdout.read() or b''
+        if code is None:
+            percentages = re.findall(rb'\((\d+%)\)', self.install_output[-512:])
+            if percentages:
+                progress = ' ' + percentages[-1].decode('ascii')
+                if progress != self.progress:
+                    self.progress = progress
+                    self.btn_play.text = self.L('installing') + progress
+                    self.btn_play.redraw()
+            self.root.after(150, self.poll_install)
+            return
 
-        def finished(code):
-            self.btn_install.enabled = True
-            self.eboot = core.eboot_path()
-            self.sfo = core.sfo_file(os.path.join(os.path.dirname(self.eboot), 'sce_sys', 'param.sfo'))
-            self.has_update = (os.path.isfile(os.path.join(core.UPDATE, 'eboot.bin')) or
-                               self.sfo.get('APP_VER') == '01.60')
-            self.chk_ru.enabled = self.has_update
-            self.apply_language()
-            if code == 0:
-                self.msg(self.L('installDone'))
-                return
-            try:
-                with open(log_path, encoding='utf-8', errors='replace') as log:
-                    detail = log.read()[-6000:].strip()
-            except OSError as e:
-                detail = str(e)
-            self.msg(self.L('installFail').format(detail or 'exit code %d' % code))
-
-        threading.Thread(target=install, daemon=True).start()
+        self.installer.stdout.close()
+        self.installer = None
+        try:
+            with open(os.path.join(core.USER, 'log', 'install-gui.log'), 'wb') as log:
+                log.write(self.install_output)
+        except OSError:
+            pass
+        if self.close_after_install:
+            self.root.destroy()
+            return
+        self.btn_install.enabled = self.btn_play.enabled = True
+        self.eboot = core.eboot_path()
+        self.sfo = core.sfo_file(os.path.join(os.path.dirname(self.eboot), 'sce_sys', 'param.sfo'))
+        self.has_update = (os.path.isfile(os.path.join(core.UPDATE, 'eboot.bin')) or
+                           self.sfo.get('APP_VER') == '01.60')
+        self.chk_ru.enabled = self.has_update
+        self.apply_language()
+        if code == 0:
+            self.msg(self.L('installDone'))
+        elif code in (130, -signal.SIGINT):
+            self.msg(self.L('installCancelled'))
+        else:
+            lines = self.install_output.decode('utf-8', 'replace').strip().splitlines()
+            detail = lines[-1][:500] if lines else 'exit code %d' % code
+            self.msg(self.L('installFail').format(detail))
 
     def on_guide(self):
         ru = self.set['lang'] == 'ru'
@@ -1353,25 +1400,23 @@ class App:
         core.save_settings(s)
 
     def on_play(self):
-        if self.proc:
-            return
-        if not os.path.isfile(self.eboot):
-            self.msg(self.L('msgNotInstalled'))
+        if self.proc or self.installer:
             return
         if not os.access(core.EMU, os.X_OK):
             self.msg(self.L('msgNoEmu'))
             return
-        if core.game_running():
-            self.msg(self.L('msgRunning'))
-            return
         try:
-            self.collect()
-            env = core.prepare_launch(self.set)
-            os.makedirs(os.path.join(core.USER, 'log'), exist_ok=True)
-            log = open(os.path.join(core.USER, 'log', 'linux_run.log'), 'w')
-            self.proc = subprocess.Popen(core.emulator_launch_args(), cwd=core.DATA_ROOT, env=env,
-                                         stdout=log, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL)
+            with core.game_lock() as lock:
+                if not os.path.isfile(core.eboot_path()):
+                    self.msg(self.L('msgNotInstalled'))
+                    return
+                self.collect()
+                env = core.prepare_launch(self.set)
+                os.makedirs(os.path.join(core.USER, 'log'), exist_ok=True)
+                with open(os.path.join(core.USER, 'log', 'linux_run.log'), 'w') as log:
+                    self.proc = subprocess.Popen(core.emulator_launch_args(), cwd=core.DATA_ROOT, env=env,
+                                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                 pass_fds=(lock.fileno(),))
         except Exception as e:
             self.msg(self.L('msgFail') + str(e))
             return
